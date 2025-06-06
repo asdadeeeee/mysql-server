@@ -198,6 +198,8 @@ void buf_flush_page_cleaner_disabled_debug_update(THD *thd, SYS_VAR *var,
 /** Initialize page_cleaner.  */
 void buf_flush_page_cleaner_init();
 
+void buf_my_page_check_init();
+
 /** Wait for any possible LRU flushes that are in progress to end. */
 void buf_flush_wait_LRU_batch_end();
 

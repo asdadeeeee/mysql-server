@@ -1135,6 +1135,7 @@ static void srv_init(void) {
   }
 
   srv_threads.m_page_cleaner_coordinator = {};
+  srv_threads.m_my_page_checker = {};
 
   srv_threads.m_page_cleaner_workers_n = srv_n_page_cleaners;
 

@@ -73,6 +73,9 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include <sys/time.h>
 #include <unistd.h>
 
+static std::unordered_map<int, std::string> my_page_check_map;
+static std::mutex my_page_check_map_mutex;
+
 static const int buf_flush_page_cleaner_priority = -20;
 #endif /* UNIV_LINUX */
 
@@ -95,6 +98,7 @@ lsn_t get_flush_sync_lsn() noexcept { return buf_flush_sync_lsn; }
 #ifdef UNIV_PFS_THREAD
 mysql_pfs_key_t page_flush_thread_key;
 mysql_pfs_key_t page_flush_coordinator_thread_key;
+mysql_pfs_key_t my_page_check_thread_key;
 #endif /* UNIV_PFS_THREAD */
 
 /** Event to synchronise with the flushing. */
@@ -226,6 +230,8 @@ static void buf_flush_sync_datafiles() {
 /** Thread tasked with flushing dirty pages from the buffer pools.
 As of now we'll have only one coordinator. */
 static void buf_flush_page_coordinator_thread();
+
+static void buf_my_page_check_thread();
 
 /** Worker thread of page_cleaner. */
 static void buf_flush_page_cleaner_thread();
@@ -2828,6 +2834,11 @@ static ulint pc_sleep_if_needed(
 bool buf_flush_page_cleaner_is_active() {
   return (srv_thread_is_active(srv_threads.m_page_cleaner_coordinator));
 }
+/** Checks if page checker are active. */
+bool buf_my_page_checker_is_active() {
+  return (srv_thread_is_active(srv_threads.m_my_page_checker));
+}
+
 
 void buf_flush_page_cleaner_init() {
   ut_ad(page_cleaner == nullptr);
@@ -2858,6 +2869,12 @@ void buf_flush_page_cleaner_init() {
 
   /* Make sure page cleaner is active. */
   ut_a(buf_flush_page_cleaner_is_active());
+}
+
+void buf_my_page_check_init(){
+  srv_threads.m_my_page_checker = os_thread_create(
+      /* key */ my_page_check_thread_key, 0, buf_my_page_check_thread);
+  srv_threads.m_my_page_checker.start();
 }
 
 /**
@@ -3581,6 +3598,19 @@ thread_exit:
   destroy_internal_thd(thd);
 }
 
+static void buf_my_page_check_thread() {
+  int counter = 0;
+  ib::info(ER_IB_MSG_1114) << "!!!!! [buf_my_page_check_thread] BEGIN !!!!!";
+  while (srv_shutdown_state.load() < SRV_SHUTDOWN_FLUSH_PHASE) {
+    {
+      std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+      my_page_check_map[counter] = "value_" + std::to_string(counter);
+      ib::info(ER_IB_MSG_1114) << "[my_page_check_map_mutex] Inserted: " << counter << " => value_" << counter;
+    }
+    ++counter;
+    std::this_thread::sleep_for(std::chrono::seconds(30));
+  }
+}
 /** Worker thread of page_cleaner. */
 static void buf_flush_page_cleaner_thread() {
 #ifdef UNIV_LINUX
