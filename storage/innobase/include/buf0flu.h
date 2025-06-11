@@ -37,6 +37,9 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "univ.i"
 #include "ut0byte.h"
 
+extern std::map<page_id_t, std::pair<bool,uint32_t>> my_page_check_map;
+extern std::mutex my_page_check_map_mutex;
+
 #ifndef UNIV_HOTBACKUP
 /** Checks if the page_cleaner is in active state. */
 bool buf_flush_page_cleaner_is_active();

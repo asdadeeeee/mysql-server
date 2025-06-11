@@ -5742,6 +5742,20 @@ bool buf_page_io_complete(buf_page_t *bpage, bool evict) {
         mutex_exit(&buf_pool->LRU_list_mutex);
       }
 
+      // mark page whether in buf
+      {
+        std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+        auto it = my_page_check_map.find(bpage->id);
+        if(it!= my_page_check_map.end()) {
+          if(evict){
+            it->second.first = false; // mark the page not in buf
+          }else{
+            it->second.first = true; // mark the page in buf
+          }
+        }
+      }
+
+
       break;
 
     default:
