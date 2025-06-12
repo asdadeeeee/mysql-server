@@ -5744,7 +5744,7 @@ bool buf_page_io_complete(buf_page_t *bpage, bool evict) {
 
       // mark page whether in buf
       {
-        std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+        // std::lock_guard<std::mutex> lock(my_page_check_map_mutex); //死锁
         auto it = my_page_check_map.find(bpage->id);
         if(it!= my_page_check_map.end()) {
           if(evict){

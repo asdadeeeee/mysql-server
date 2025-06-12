@@ -32,6 +32,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 
 #include "buf0types.h"
 #include "mtr0mtr.h"
+#include <cstdint>
 #include <math.h>
 #include <my_dbug.h>
 #include <mysql/service_thd_wait.h>
@@ -3607,9 +3608,11 @@ thread_exit:
 static void buf_my_page_check_thread() {
   ib::info(ER_IB_MSG_1114) << "!!!!! [buf_my_page_check_thread] BEGIN !!!!!";
   std::this_thread::sleep_for(std::chrono::seconds(30));
+  uint64_t round = 0;
   while (srv_shutdown_state.load() < SRV_SHUTDOWN_FLUSH_PHASE) {
     {
       std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+      ib::info() << "[buf_my_page_check_thread] round=" << round++;
       for (auto entry = my_page_check_map.begin(); entry != my_page_check_map.end(); ) {
         mtr_t mtr;
         mtr.start();
@@ -3653,6 +3656,7 @@ static void buf_my_page_check_thread() {
                 clean and is not IO-fixed or buffer fixed. */
 
                 if (buf_LRU_free_page(bpage, true)) {
+                  ib::info() << "[buf_my_page_check_thread] page_id=" << page_id << " FREE";
                   entry->second.first = false; // 更新为不在buf中
                   mtr.commit();
                   entry++;
@@ -3670,18 +3674,21 @@ static void buf_my_page_check_thread() {
 
                 Note: There is no guarantee that this page has actually
                 been freed, only that it has been flushed to disk */
-                mutex_enter(&buf_pool->flush_state_mutex);
+                // mutex_enter(&buf_pool->flush_state_mutex);
 
-                buf_page_set_io_fix(bpage, BUF_IO_WRITE);
+                // buf_page_set_io_fix(bpage, BUF_IO_WRITE);
 
-                mutex_exit(&buf_pool->flush_state_mutex);
+                
     
                 if(buf_flush_page(buf_pool, bpage, BUF_FLUSH_SINGLE_PAGE, true)){
+                  ib::info() << "[buf_my_page_check_thread] page_id=" << page_id << " FLUSH ";
                   entry->second.first = false; // 更新为不在buf中
                   mtr.commit();
                   entry++;
+                  // mutex_exit(&buf_pool->flush_state_mutex);
                   continue;
                 }
+                // mutex_exit(&buf_pool->flush_state_mutex);
 
                 // buf_page_io_complete(bpage, true);
                 
@@ -3752,7 +3759,7 @@ static void buf_my_page_check_thread() {
         entry++;
       }
     }
-    std::this_thread::sleep_for(std::chrono::seconds(30));
+    std::this_thread::sleep_for(std::chrono::seconds(3));
   }
 }
 /** Worker thread of page_cleaner. */
