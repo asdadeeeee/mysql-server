@@ -478,6 +478,217 @@ bool BlockReporter::is_corrupted() const {
 
   ut_error;
 }
+bool BlockReporter::is_corrupted_double_check(uint32_t check_sum) const {
+  /* This function should be used for unencrypted pages. During recovery it is
+  possible that this function is called for encrypted pages, when decryption
+  failed. So report it as corrupted. */
+  if (is_encrypted()) {
+    return true;
+  }
+
+  if (!m_page_size.is_compressed() &&
+      memcmp(
+          m_read_buf + FIL_PAGE_LSN + 4,
+          m_read_buf + m_page_size.logical() - FIL_PAGE_END_LSN_OLD_CHKSUM + 4,
+          4)) {
+    /* Stored log sequence numbers at the start and the end
+    of page do not match */
+
+    return (true);
+  }
+
+  buf_page_lsn_check(m_check_lsn, m_read_buf);
+
+  /* Check whether the checksum fields have correct values */
+
+  if (srv_checksum_algorithm == SRV_CHECKSUM_ALGORITHM_NONE ||
+      m_skip_checksum) {
+    return (false);
+  }
+  // todo 增加对压缩页的判断
+  if (m_page_size.is_compressed()) {
+    return (!verify_zip_checksum());
+  }
+
+  const auto checksum_field1 =
+      mach_read_from_4(m_read_buf + FIL_PAGE_SPACE_OR_CHKSUM);
+
+  const auto checksum_field2 = mach_read_from_4(
+      m_read_buf + m_page_size.logical() - FIL_PAGE_END_LSN_OLD_CHKSUM);
+
+  static_assert(FIL_PAGE_LSN % 8 == 0, "FIL_PAGE_LSN must be 64 bit aligned");
+
+  /* declare empty pages non-corrupted */
+  if (checksum_field1 == 0 && checksum_field2 == 0 &&
+      mach_read_from_8(m_read_buf + FIL_PAGE_LSN) == 0) {
+    /* make sure that the page is really empty */
+
+    bool empty = true;
+#ifndef UNIV_HOTBACKUP
+    for (ulint i = 0; i < m_page_size.logical(); i++) {
+      /* The FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID has been
+      repurposed for page compression. It can be
+      set for uncompressed empty pages. */
+
+      if ((i < FIL_PAGE_FILE_FLUSH_LSN ||
+           i >= FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID) &&
+          m_read_buf[i] != 0) {
+        empty = false;
+        break;
+      }
+    }
+
+    report_empty_page(empty);
+
+#endif /* !UNIV_HOTBACKUP */
+    return (!empty);
+  }
+
+  const page_id_t page_id(mach_read_from_4(m_read_buf + FIL_PAGE_SPACE_ID),
+                          mach_read_from_4(m_read_buf + FIL_PAGE_OFFSET));
+
+  DBUG_EXECUTE_IF("buf_page_import_corrupt_failure", return (true););
+  const srv_checksum_algorithm_t curr_algo =
+      static_cast<srv_checksum_algorithm_t>(srv_checksum_algorithm);
+
+  bool legacy_checksum_checked = false;
+
+  if (check_sum != checksum_field1) {
+    return true;
+  }
+
+  switch (curr_algo) {
+    case SRV_CHECKSUM_ALGORITHM_CRC32:
+    case SRV_CHECKSUM_ALGORITHM_STRICT_CRC32:
+
+      if (is_checksum_valid_crc32(checksum_field1, checksum_field2, curr_algo,
+                                  false)) {
+        return (false);
+      }
+
+      if (is_checksum_valid_none(checksum_field1, checksum_field2, curr_algo)) {
+#ifndef UNIV_HOTBACKUP
+        if (curr_algo == SRV_CHECKSUM_ALGORITHM_STRICT_CRC32) {
+          page_warn_strict_checksum(curr_algo, SRV_CHECKSUM_ALGORITHM_NONE,
+                                    page_id);
+        }
+
+        print_crc32_checksum(checksum_field1, checksum_field2);
+#endif /* !UNIV_HOTBACKUP */
+        return (false);
+      }
+
+      /* We need to check whether the stored checksum matches legacy
+      big endian checksum or Innodb checksum. We optimize the order
+      based on earlier results. if earlier we have found pages
+      matching legacy big endian checksum, we try to match it first.
+      Otherwise we check innodb checksum first. */
+      if (legacy_big_endian_checksum) {
+        if (is_checksum_valid_crc32(checksum_field1, checksum_field2, curr_algo,
+                                    true)) {
+          return (false);
+        }
+        legacy_checksum_checked = true;
+      }
+
+      if (is_checksum_valid_innodb(checksum_field1, checksum_field2,
+                                   curr_algo)) {
+#ifndef UNIV_HOTBACKUP
+        if (curr_algo == SRV_CHECKSUM_ALGORITHM_STRICT_CRC32) {
+          page_warn_strict_checksum(curr_algo, SRV_CHECKSUM_ALGORITHM_INNODB,
+                                    page_id);
+        }
+#endif /* !UNIV_HOTBACKUP */
+        return (false);
+      }
+
+      /* If legacy checksum is not checked, do it now. */
+      if (!legacy_checksum_checked &&
+          is_checksum_valid_crc32(checksum_field1, checksum_field2, curr_algo,
+                                  true)) {
+        legacy_big_endian_checksum = true;
+        return (false);
+      }
+
+      print_crc32_fail();
+      return (true);
+
+    case SRV_CHECKSUM_ALGORITHM_INNODB:
+    case SRV_CHECKSUM_ALGORITHM_STRICT_INNODB:
+
+      if (is_checksum_valid_innodb(checksum_field1, checksum_field2,
+                                   curr_algo)) {
+        return (false);
+      }
+
+      if (is_checksum_valid_none(checksum_field1, checksum_field2, curr_algo)) {
+#ifndef UNIV_HOTBACKUP
+        if (curr_algo == SRV_CHECKSUM_ALGORITHM_STRICT_INNODB) {
+          page_warn_strict_checksum(curr_algo, SRV_CHECKSUM_ALGORITHM_NONE,
+                                    page_id);
+        }
+
+        print_strict_innodb(checksum_field1, checksum_field2);
+#endif /* !UNIV_HOTBACKUP */
+        return (false);
+      }
+
+      if (is_checksum_valid_crc32(checksum_field1, checksum_field2, curr_algo,
+                                  false) ||
+          is_checksum_valid_crc32(checksum_field1, checksum_field2, curr_algo,
+                                  true)) {
+#ifndef UNIV_HOTBACKUP
+        if (curr_algo == SRV_CHECKSUM_ALGORITHM_STRICT_INNODB) {
+          page_warn_strict_checksum(curr_algo, SRV_CHECKSUM_ALGORITHM_CRC32,
+                                    page_id);
+        }
+#endif /* !UNIV_HOTBACKUP */
+
+        return (false);
+      }
+
+      print_innodb_fail();
+      return (true);
+
+    case SRV_CHECKSUM_ALGORITHM_STRICT_NONE:
+
+      if (is_checksum_valid_none(checksum_field1, checksum_field2, curr_algo)) {
+        return (false);
+      }
+
+      if (is_checksum_valid_crc32(checksum_field1, checksum_field2, curr_algo,
+                                  false) ||
+          is_checksum_valid_crc32(checksum_field1, checksum_field2, curr_algo,
+                                  true)) {
+#ifndef UNIV_HOTBACKUP
+        page_warn_strict_checksum(curr_algo, SRV_CHECKSUM_ALGORITHM_CRC32,
+                                  page_id);
+#endif /* !UNIV_HOTBACKUP */
+        return (false);
+      }
+
+      if (is_checksum_valid_innodb(checksum_field1, checksum_field2,
+                                   curr_algo)) {
+#ifndef UNIV_HOTBACKUP
+        page_warn_strict_checksum(curr_algo, SRV_CHECKSUM_ALGORITHM_INNODB,
+                                  page_id);
+#endif /* !UNIV_HOTBACKUP */
+        return (false);
+      }
+
+      print_none_fail();
+      return (true);
+
+    case SRV_CHECKSUM_ALGORITHM_NONE:
+      /* should have returned false earlier */
+      break;
+      /* no default so the compiler will emit a warning if new enum
+      is added and not handled here */
+  }
+
+  ut_error;
+}
+
 
 uint32_t BlockReporter::calc_zip_checksum(srv_checksum_algorithm_t algo) const {
   return (calc_zip_checksum(m_read_buf, m_page_size.physical(), algo));

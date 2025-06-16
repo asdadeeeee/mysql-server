@@ -36,9 +36,11 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "buf0types.h"
 #include "univ.i"
 #include "ut0byte.h"
+#include <thread>
 
 extern std::map<page_id_t, std::pair<bool,uint32_t>> my_page_check_map;
 extern std::mutex my_page_check_map_mutex;
+extern std::thread::id my_page_check_thread_id;
 
 #ifndef UNIV_HOTBACKUP
 /** Checks if the page_cleaner is in active state. */
