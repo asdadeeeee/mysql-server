@@ -84,7 +84,7 @@ Data Signing_Key::sign(const void *message, size_t length) {
  */
 Signing_Key::Signing_Key(const std::string &file_name)
     : m_private_key{EVP_PKEY_new()} {
-  std::unique_ptr<FILE, decltype(&fclose)> fp(fopen(file_name.c_str(), "rb"),
+  std::unique_ptr<FILE, int(*)(FILE*)> fp(fopen(file_name.c_str(), "rb"),
                                               &fclose);
   if (!fp) {
     log_error("Cannot open signing key file " + file_name + "\n");

@@ -30,6 +30,10 @@ this program; if not, write to the Free Software Foundation, Inc.,
  Created 11/11/1995 Heikki Tuuri
  *******************************************************/
 
+#include "buf0types.h"
+#include "mtr0mtr.h"
+#include "ut0dbg.h"
+#include <cstdint>
 #include <math.h>
 #include <my_dbug.h>
 #include <mysql/service_thd_wait.h>
@@ -72,6 +76,9 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <unistd.h>
+std::map<page_id_t, std::pair<bool, uint32_t>> my_page_check_map;
+std::mutex my_page_check_map_mutex;
+std::thread::id my_page_check_thread_id{};
 
 static const int buf_flush_page_cleaner_priority = -20;
 #endif /* UNIV_LINUX */
@@ -95,6 +102,7 @@ lsn_t get_flush_sync_lsn() noexcept { return buf_flush_sync_lsn; }
 #ifdef UNIV_PFS_THREAD
 mysql_pfs_key_t page_flush_thread_key;
 mysql_pfs_key_t page_flush_coordinator_thread_key;
+mysql_pfs_key_t my_page_check_thread_key;
 #endif /* UNIV_PFS_THREAD */
 
 /** Event to synchronise with the flushing. */
@@ -226,6 +234,8 @@ static void buf_flush_sync_datafiles() {
 /** Thread tasked with flushing dirty pages from the buffer pools.
 As of now we'll have only one coordinator. */
 static void buf_flush_page_coordinator_thread();
+
+static void buf_my_page_check_thread();
 
 /** Worker thread of page_cleaner. */
 static void buf_flush_page_cleaner_thread();
@@ -750,14 +760,14 @@ static bool buf_flush_ready_for_flush_gen(buf_page_t *bpage,
   ut_ad(bpage->in_flush_list);
 
   switch (flush_type) {
-    case BUF_FLUSH_LIST:
-      return (buf_page_get_state(bpage) != BUF_BLOCK_REMOVE_HASH);
-    case BUF_FLUSH_LRU:
-    case BUF_FLUSH_SINGLE_PAGE:
-      return true;
+  case BUF_FLUSH_LIST:
+    return (buf_page_get_state(bpage) != BUF_BLOCK_REMOVE_HASH);
+  case BUF_FLUSH_LRU:
+  case BUF_FLUSH_SINGLE_PAGE:
+    return true;
 
-    case BUF_FLUSH_N_TYPES:
-      break;
+  case BUF_FLUSH_N_TYPES:
+    break;
   }
 
   ut_error;
@@ -797,25 +807,25 @@ void buf_flush_remove(buf_page_t *bpage) {
   buf_pool->oldest_hp.adjust(bpage);
 
   switch (buf_page_get_state(bpage)) {
-    case BUF_BLOCK_POOL_WATCH:
-    case BUF_BLOCK_ZIP_PAGE:
-      /* Clean compressed pages should not be on the flush list */
-    case BUF_BLOCK_NOT_USED:
-    case BUF_BLOCK_READY_FOR_USE:
-    case BUF_BLOCK_MEMORY:
-    case BUF_BLOCK_REMOVE_HASH:
-      ut_error;
-      return;
-    case BUF_BLOCK_ZIP_DIRTY:
-      buf_page_set_state(bpage, BUF_BLOCK_ZIP_PAGE);
-      UT_LIST_REMOVE(buf_pool->flush_list, bpage);
+  case BUF_BLOCK_POOL_WATCH:
+  case BUF_BLOCK_ZIP_PAGE:
+    /* Clean compressed pages should not be on the flush list */
+  case BUF_BLOCK_NOT_USED:
+  case BUF_BLOCK_READY_FOR_USE:
+  case BUF_BLOCK_MEMORY:
+  case BUF_BLOCK_REMOVE_HASH:
+    ut_error;
+    return;
+  case BUF_BLOCK_ZIP_DIRTY:
+    buf_page_set_state(bpage, BUF_BLOCK_ZIP_PAGE);
+    UT_LIST_REMOVE(buf_pool->flush_list, bpage);
 #if defined UNIV_DEBUG || defined UNIV_BUF_DEBUG
-      buf_LRU_insert_zip_clean(bpage);
+    buf_LRU_insert_zip_clean(bpage);
 #endif /* UNIV_DEBUG || UNIV_BUF_DEBUG */
-      break;
-    case BUF_BLOCK_FILE_PAGE:
-      UT_LIST_REMOVE(buf_pool->flush_list, bpage);
-      break;
+    break;
+  case BUF_BLOCK_FILE_PAGE:
+    UT_LIST_REMOVE(buf_pool->flush_list, bpage);
+    break;
   }
 
   /* If the flush_rbt is active then delete from there as well. */
@@ -970,17 +980,17 @@ void buf_flush_update_zip_checksum(buf_frame_t *page, ulint size, lsn_t lsn,
 
 bool page_is_uncompressed_type(const byte *page) {
   switch (fil_page_get_type(page)) {
-    case FIL_PAGE_TYPE_ALLOCATED:
-    case FIL_PAGE_INODE:
-    case FIL_PAGE_IBUF_BITMAP:
-    case FIL_PAGE_TYPE_FSP_HDR:
-    case FIL_PAGE_TYPE_XDES:
-    case FIL_PAGE_TYPE_ZLOB_FIRST:
-    case FIL_PAGE_TYPE_ZLOB_DATA:
-    case FIL_PAGE_TYPE_ZLOB_INDEX:
-    case FIL_PAGE_TYPE_ZLOB_FRAG:
-    case FIL_PAGE_TYPE_ZLOB_FRAG_ENTRY:
-      return (true);
+  case FIL_PAGE_TYPE_ALLOCATED:
+  case FIL_PAGE_INODE:
+  case FIL_PAGE_IBUF_BITMAP:
+  case FIL_PAGE_TYPE_FSP_HDR:
+  case FIL_PAGE_TYPE_XDES:
+  case FIL_PAGE_TYPE_ZLOB_FIRST:
+  case FIL_PAGE_TYPE_ZLOB_DATA:
+  case FIL_PAGE_TYPE_ZLOB_INDEX:
+  case FIL_PAGE_TYPE_ZLOB_FRAG:
+  case FIL_PAGE_TYPE_ZLOB_FRAG_ENTRY:
+    return (true);
   }
   return (false);
 }
@@ -1014,34 +1024,34 @@ void buf_flush_init_for_writing(const buf_block_t *block, byte *page,
     ut_ad(size <= UNIV_ZIP_SIZE_MAX);
 
     switch (fil_page_get_type(page)) {
-      case FIL_PAGE_TYPE_ALLOCATED:
-      case FIL_PAGE_INODE:
-      case FIL_PAGE_IBUF_BITMAP:
-      case FIL_PAGE_TYPE_FSP_HDR:
-      case FIL_PAGE_TYPE_XDES:
-      case FIL_PAGE_TYPE_ZLOB_FIRST:
-      case FIL_PAGE_TYPE_ZLOB_DATA:
-      case FIL_PAGE_TYPE_ZLOB_INDEX:
-      case FIL_PAGE_TYPE_ZLOB_FRAG:
-      case FIL_PAGE_TYPE_ZLOB_FRAG_ENTRY:
-        /* These are essentially uncompressed pages. */
-        ut_ad(page_is_uncompressed_type(page));
-        /* Skip copy if they points to same memory: clone page copy. */
-        if (page_zip->data != page) {
-          memcpy(page_zip->data, page, size);
-        }
-        [[fallthrough]];
-      case FIL_PAGE_TYPE_ZBLOB:
-      case FIL_PAGE_TYPE_ZBLOB2:
-      case FIL_PAGE_SDI_ZBLOB:
-      case FIL_PAGE_INDEX:
-      case FIL_PAGE_SDI:
-      case FIL_PAGE_RTREE:
+    case FIL_PAGE_TYPE_ALLOCATED:
+    case FIL_PAGE_INODE:
+    case FIL_PAGE_IBUF_BITMAP:
+    case FIL_PAGE_TYPE_FSP_HDR:
+    case FIL_PAGE_TYPE_XDES:
+    case FIL_PAGE_TYPE_ZLOB_FIRST:
+    case FIL_PAGE_TYPE_ZLOB_DATA:
+    case FIL_PAGE_TYPE_ZLOB_INDEX:
+    case FIL_PAGE_TYPE_ZLOB_FRAG:
+    case FIL_PAGE_TYPE_ZLOB_FRAG_ENTRY:
+      /* These are essentially uncompressed pages. */
+      ut_ad(page_is_uncompressed_type(page));
+      /* Skip copy if they points to same memory: clone page copy. */
+      if (page_zip->data != page) {
+        memcpy(page_zip->data, page, size);
+      }
+      [[fallthrough]];
+    case FIL_PAGE_TYPE_ZBLOB:
+    case FIL_PAGE_TYPE_ZBLOB2:
+    case FIL_PAGE_SDI_ZBLOB:
+    case FIL_PAGE_INDEX:
+    case FIL_PAGE_SDI:
+    case FIL_PAGE_RTREE:
 
-        buf_flush_update_zip_checksum(page_zip->data, size, newest_lsn,
-                                      skip_lsn_check);
+      buf_flush_update_zip_checksum(page_zip->data, size, newest_lsn,
+                                    skip_lsn_check);
 
-        return;
+      return;
     }
 
     ib::error(ER_IB_MSG_124) << "The compressed page to be written"
@@ -1072,49 +1082,49 @@ void buf_flush_init_for_writing(const buf_block_t *block, byte *page,
       ulint reset_type = page_type;
 
       switch (block->page.id.page_no() % 16384) {
-        case 0:
-          reset_type = block->page.id.page_no() == 0 ? FIL_PAGE_TYPE_FSP_HDR
-                                                     : FIL_PAGE_TYPE_XDES;
+      case 0:
+        reset_type = block->page.id.page_no() == 0 ? FIL_PAGE_TYPE_FSP_HDR
+                                                   : FIL_PAGE_TYPE_XDES;
+        break;
+      case 1:
+        reset_type = FIL_PAGE_IBUF_BITMAP;
+        break;
+      default:
+        switch (page_type) {
+        case FIL_PAGE_INDEX:
+        case FIL_PAGE_RTREE:
+        case FIL_PAGE_SDI:
+        case FIL_PAGE_UNDO_LOG:
+        case FIL_PAGE_INODE:
+        case FIL_PAGE_IBUF_FREE_LIST:
+        case FIL_PAGE_TYPE_ALLOCATED:
+        case FIL_PAGE_TYPE_SYS:
+        case FIL_PAGE_TYPE_TRX_SYS:
+        case FIL_PAGE_TYPE_BLOB:
+        case FIL_PAGE_TYPE_ZBLOB:
+        case FIL_PAGE_TYPE_ZBLOB2:
+        case FIL_PAGE_SDI_BLOB:
+        case FIL_PAGE_SDI_ZBLOB:
+        case FIL_PAGE_TYPE_LOB_INDEX:
+        case FIL_PAGE_TYPE_LOB_DATA:
+        case FIL_PAGE_TYPE_LOB_FIRST:
+        case FIL_PAGE_TYPE_ZLOB_FIRST:
+        case FIL_PAGE_TYPE_ZLOB_DATA:
+        case FIL_PAGE_TYPE_ZLOB_INDEX:
+        case FIL_PAGE_TYPE_ZLOB_FRAG:
+        case FIL_PAGE_TYPE_ZLOB_FRAG_ENTRY:
+        case FIL_PAGE_TYPE_RSEG_ARRAY:
           break;
-        case 1:
-          reset_type = FIL_PAGE_IBUF_BITMAP;
-          break;
+        case FIL_PAGE_TYPE_FSP_HDR:
+        case FIL_PAGE_TYPE_XDES:
+        case FIL_PAGE_IBUF_BITMAP:
+          /* These pages should have
+          predetermined page numbers
+          (see above). */
         default:
-          switch (page_type) {
-            case FIL_PAGE_INDEX:
-            case FIL_PAGE_RTREE:
-            case FIL_PAGE_SDI:
-            case FIL_PAGE_UNDO_LOG:
-            case FIL_PAGE_INODE:
-            case FIL_PAGE_IBUF_FREE_LIST:
-            case FIL_PAGE_TYPE_ALLOCATED:
-            case FIL_PAGE_TYPE_SYS:
-            case FIL_PAGE_TYPE_TRX_SYS:
-            case FIL_PAGE_TYPE_BLOB:
-            case FIL_PAGE_TYPE_ZBLOB:
-            case FIL_PAGE_TYPE_ZBLOB2:
-            case FIL_PAGE_SDI_BLOB:
-            case FIL_PAGE_SDI_ZBLOB:
-            case FIL_PAGE_TYPE_LOB_INDEX:
-            case FIL_PAGE_TYPE_LOB_DATA:
-            case FIL_PAGE_TYPE_LOB_FIRST:
-            case FIL_PAGE_TYPE_ZLOB_FIRST:
-            case FIL_PAGE_TYPE_ZLOB_DATA:
-            case FIL_PAGE_TYPE_ZLOB_INDEX:
-            case FIL_PAGE_TYPE_ZLOB_FRAG:
-            case FIL_PAGE_TYPE_ZLOB_FRAG_ENTRY:
-            case FIL_PAGE_TYPE_RSEG_ARRAY:
-              break;
-            case FIL_PAGE_TYPE_FSP_HDR:
-            case FIL_PAGE_TYPE_XDES:
-            case FIL_PAGE_IBUF_BITMAP:
-              /* These pages should have
-              predetermined page numbers
-              (see above). */
-            default:
-              reset_type = FIL_PAGE_TYPE_UNKNOWN;
-              break;
-          }
+          reset_type = FIL_PAGE_TYPE_UNKNOWN;
+          break;
+        }
       }
 
       if (UNIV_UNLIKELY(page_type != reset_type)) {
@@ -1126,23 +1136,23 @@ void buf_flush_init_for_writing(const buf_block_t *block, byte *page,
     }
 
     switch ((srv_checksum_algorithm_t)srv_checksum_algorithm) {
-      case SRV_CHECKSUM_ALGORITHM_CRC32:
-      case SRV_CHECKSUM_ALGORITHM_STRICT_CRC32:
-        checksum = buf_calc_page_crc32(page);
-        mach_write_to_4(page + FIL_PAGE_SPACE_OR_CHKSUM, checksum);
-        break;
-      case SRV_CHECKSUM_ALGORITHM_INNODB:
-      case SRV_CHECKSUM_ALGORITHM_STRICT_INNODB:
-        checksum = (uint32_t)buf_calc_page_new_checksum(page);
-        mach_write_to_4(page + FIL_PAGE_SPACE_OR_CHKSUM, checksum);
-        checksum = (uint32_t)buf_calc_page_old_checksum(page);
-        break;
-      case SRV_CHECKSUM_ALGORITHM_NONE:
-      case SRV_CHECKSUM_ALGORITHM_STRICT_NONE:
-        mach_write_to_4(page + FIL_PAGE_SPACE_OR_CHKSUM, checksum);
-        break;
-        /* no default so the compiler will emit a warning if
-        new enum is added and not handled here */
+    case SRV_CHECKSUM_ALGORITHM_CRC32:
+    case SRV_CHECKSUM_ALGORITHM_STRICT_CRC32:
+      checksum = buf_calc_page_crc32(page);
+      mach_write_to_4(page + FIL_PAGE_SPACE_OR_CHKSUM, checksum);
+      break;
+    case SRV_CHECKSUM_ALGORITHM_INNODB:
+    case SRV_CHECKSUM_ALGORITHM_STRICT_INNODB:
+      checksum = (uint32_t)buf_calc_page_new_checksum(page);
+      mach_write_to_4(page + FIL_PAGE_SPACE_OR_CHKSUM, checksum);
+      checksum = (uint32_t)buf_calc_page_old_checksum(page);
+      break;
+    case SRV_CHECKSUM_ALGORITHM_NONE:
+    case SRV_CHECKSUM_ALGORITHM_STRICT_NONE:
+      mach_write_to_4(page + FIL_PAGE_SPACE_OR_CHKSUM, checksum);
+      break;
+      /* no default so the compiler will emit a warning if
+      new enum is added and not handled here */
     }
   }
 
@@ -1161,6 +1171,16 @@ void buf_flush_init_for_writing(const buf_block_t *block, byte *page,
 
   mach_write_to_4(page + UNIV_PAGE_SIZE - FIL_PAGE_END_LSN_OLD_CHKSUM,
                   checksum);
+  if (block != nullptr) {
+    // 记录该页对应的checksum
+    if (my_page_check_thread_id != std::this_thread::get_id()) {
+      std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+      my_page_check_map[block->get_page_id()] = {true, checksum};
+    } else {
+      // 如果是check线程，则已经加过锁，无需加锁
+      my_page_check_map[block->get_page_id()] = {true, checksum};
+    }
+  }
 }
 
 #ifndef UNIV_HOTBACKUP
@@ -1224,38 +1244,38 @@ static void buf_flush_write_block_low(buf_page_t *bpage, buf_flush_t flush_type,
   });
 
   switch (buf_page_get_state(bpage)) {
-    case BUF_BLOCK_POOL_WATCH:
-    case BUF_BLOCK_ZIP_PAGE: /* The page should be dirty. */
-    case BUF_BLOCK_NOT_USED:
-    case BUF_BLOCK_READY_FOR_USE:
-    case BUF_BLOCK_MEMORY:
-    case BUF_BLOCK_REMOVE_HASH:
-      ut_error;
-      break;
-    case BUF_BLOCK_ZIP_DIRTY: {
-      frame = bpage->zip.data;
+  case BUF_BLOCK_POOL_WATCH:
+  case BUF_BLOCK_ZIP_PAGE: /* The page should be dirty. */
+  case BUF_BLOCK_NOT_USED:
+  case BUF_BLOCK_READY_FOR_USE:
+  case BUF_BLOCK_MEMORY:
+  case BUF_BLOCK_REMOVE_HASH:
+    ut_error;
+    break;
+  case BUF_BLOCK_ZIP_DIRTY: {
+    frame = bpage->zip.data;
       BlockReporter reporter =
           BlockReporter(false, frame, bpage->size,
                         fsp_is_checksum_disabled(bpage->id.space()));
 
-      mach_write_to_8(frame + FIL_PAGE_LSN, bpage->get_newest_lsn());
+    mach_write_to_8(frame + FIL_PAGE_LSN, bpage->get_newest_lsn());
 
-      ut_a(reporter.verify_zip_checksum());
-      break;
+    ut_a(reporter.verify_zip_checksum());
+    break;
+  }
+  case BUF_BLOCK_FILE_PAGE:
+    frame = bpage->zip.data;
+    if (!frame) {
+      frame = ((buf_block_t *)bpage)->frame;
     }
-    case BUF_BLOCK_FILE_PAGE:
-      frame = bpage->zip.data;
-      if (!frame) {
-        frame = ((buf_block_t *)bpage)->frame;
-      }
 
-      buf_flush_init_for_writing(
-          reinterpret_cast<const buf_block_t *>(bpage),
-          reinterpret_cast<const buf_block_t *>(bpage)->frame,
-          bpage->zip.data ? &bpage->zip : nullptr, bpage->get_newest_lsn(),
-          fsp_is_checksum_disabled(bpage->id.space()),
-          false /* do not skip lsn check */);
-      break;
+    buf_flush_init_for_writing(
+        reinterpret_cast<const buf_block_t *>(bpage),
+        reinterpret_cast<const buf_block_t *>(bpage)->frame,
+        bpage->zip.data ? &bpage->zip : nullptr, bpage->get_newest_lsn(),
+        fsp_is_checksum_disabled(bpage->id.space()),
+        false /* do not skip lsn check */);
+    break;
   }
 
   dberr_t err = dblwr::write(flush_type, bpage, sync);
@@ -1968,16 +1988,16 @@ static ulint buf_flush_batch(buf_pool_t *buf_pool, buf_flush_t flush_type,
   /* Note: The buffer pool mutexes is released and reacquired within
   the flush functions. */
   switch (flush_type) {
-    case BUF_FLUSH_LRU:
-      mutex_enter(&buf_pool->LRU_list_mutex);
-      count = buf_do_LRU_batch(buf_pool, min_n);
-      mutex_exit(&buf_pool->LRU_list_mutex);
-      break;
-    case BUF_FLUSH_LIST:
-      count = buf_do_flush_list_batch(buf_pool, min_n, lsn_limit);
-      break;
-    default:
-      ut_error;
+  case BUF_FLUSH_LRU:
+    mutex_enter(&buf_pool->LRU_list_mutex);
+    count = buf_do_LRU_batch(buf_pool, min_n);
+    mutex_exit(&buf_pool->LRU_list_mutex);
+    break;
+  case BUF_FLUSH_LIST:
+    count = buf_do_flush_list_batch(buf_pool, min_n, lsn_limit);
+    break;
+  default:
+    ut_error;
   }
 
   DBUG_PRINT("ib_buf", ("flush %u completed, %u pages", unsigned(flush_type),
@@ -2828,6 +2848,11 @@ static ulint pc_sleep_if_needed(
 bool buf_flush_page_cleaner_is_active() {
   return (srv_thread_is_active(srv_threads.m_page_cleaner_coordinator));
 }
+/** Checks if page checker are active. */
+bool buf_my_page_checker_is_active() {
+  return (srv_thread_is_active(srv_threads.m_my_page_checker));
+}
+
 
 void buf_flush_page_cleaner_init() {
   ut_ad(page_cleaner == nullptr);
@@ -2858,6 +2883,12 @@ void buf_flush_page_cleaner_init() {
 
   /* Make sure page cleaner is active. */
   ut_a(buf_flush_page_cleaner_is_active());
+}
+
+void buf_my_page_check_init() {
+  srv_threads.m_my_page_checker = os_thread_create(
+      /* key */ my_page_check_thread_key, 0, buf_my_page_check_thread);
+  srv_threads.m_my_page_checker.start();
 }
 
 /**
@@ -3227,25 +3258,25 @@ static void buf_flush_page_coordinator_thread() {
     }
 
     switch (recv_sys->flush_type) {
-      case BUF_FLUSH_LRU:
-        /* Flush pages from end of LRU if required */
-        pc_request(0, LSN_MAX);
+    case BUF_FLUSH_LRU:
+      /* Flush pages from end of LRU if required */
+      pc_request(0, LSN_MAX);
+      while (pc_flush_slot() > 0) {
+      }
+      pc_wait_finished(&n_flushed_lru, &n_flushed_list);
+      break;
+
+    case BUF_FLUSH_LIST:
+      /* Flush all pages */
+      do {
+        pc_request(ULINT_MAX, LSN_MAX);
         while (pc_flush_slot() > 0) {
         }
-        pc_wait_finished(&n_flushed_lru, &n_flushed_list);
-        break;
+      } while (!pc_wait_finished(&n_flushed_lru, &n_flushed_list));
+      break;
 
-      case BUF_FLUSH_LIST:
-        /* Flush all pages */
-        do {
-          pc_request(ULINT_MAX, LSN_MAX);
-          while (pc_flush_slot() > 0) {
-          }
-        } while (!pc_wait_finished(&n_flushed_lru, &n_flushed_list));
-        break;
-
-      default:
-        ut_d(ut_error);
+    default:
+      ut_d(ut_error);
     }
 
     os_event_reset(recv_sys->flush_start);
@@ -3580,7 +3611,360 @@ thread_exit:
 
   destroy_internal_thd(thd);
 }
+// #define  use_copy
+static void buf_my_page_check_thread() {
+  ib::info(ER_IB_MSG_1114) << "!!!!! [buf_my_page_check_thread] BEGIN !!!!!";
+  my_page_check_thread_id = std::this_thread::get_id();
+  std::this_thread::sleep_for(std::chrono::seconds(30));
+  uint64_t round = 0;
+  while (srv_shutdown_state.load() < SRV_SHUTDOWN_FLUSH_PHASE) {
+#ifdef use_copy
+    {
+      std::map<page_id_t, std::pair<bool, uint32_t>> my_page_check_map_copy;
+      {
+        std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+        my_page_check_map_copy = my_page_check_map;
+      }
 
+      ib::info() << "[buf_my_page_check_thread] round=" << round++;
+      for (auto entry = my_page_check_map_copy.begin();
+           entry != my_page_check_map_copy.end();) {
+        mtr_t mtr;
+        mtr.start();
+        const page_id_t &page_id = entry->first;
+        bool in_buf = entry->second.first;
+        // uint32_t old_crc = entry.second.second;
+
+        bool found;
+        const page_size_t page_size(
+            fil_space_get_page_size(page_id.space(), &found));
+        if (!found) {
+          ib::warn() << "[buf_my_page_check_thread] page_id=" << page_id
+                     << " space not found";
+        }
+
+        if (in_buf) {
+          buf_pool_t *buf_pool = buf_pool_get(page_id);
+
+          mtr_t page_get_mtr;
+          page_get_mtr.start();
+          buf_block_t *buf_block = buf_page_get_gen(
+              page_id, page_size, RW_S_LATCH, nullptr,
+              Page_fetch::POSSIBLY_FREED, UT_LOCATION_HERE, &page_get_mtr);
+          ;
+          mutex_enter(&buf_pool->LRU_list_mutex);
+          ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
+          page_get_mtr.commit();
+
+          if (buf_block->page.was_stale()) {
+            ib::info() << "[buf_my_page_check_thread] page_id=" << page_id
+                       << " is stale, erase from map";
+
+            entry = my_page_check_map_copy.erase(entry);
+            {
+              std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+              my_page_check_map.erase(page_id);
+            }
+            mtr.commit();
+            mutex_exit(&buf_pool->LRU_list_mutex);
+            continue;
+          } else {
+            buf_page_t *bpage = &buf_block->page;
+            // buf_block_unfix(bpage);理论上不需要这个使其释放  不管脏页干净页
+            // mtr提交时会释放将其-1；
+            auto block_mutex = buf_page_get_mutex(bpage);
+            mutex_enter(block_mutex);
+
+            /* block is ready for eviction i.e., it is
+            clean and is not IO-fixed or buffer fixed. */
+            if (buf_flush_ready_for_replace(bpage)) {
+              /* block is ready for eviction i.e., it is
+              clean and is not IO-fixed or buffer fixed. */
+
+              if (buf_LRU_free_page(bpage, true)) {
+                // ib::info() << "[buf_my_page_check_thread] page_id=" <<
+                // page_id << " FREE";
+
+                entry->second.first = false;
+
+                {
+                  std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+                  auto it = my_page_check_map.find(page_id);
+                  if (it != my_page_check_map.end()) {
+                    it->second.first = false; // 更新为不在buf中
+                  }
+                }
+                mtr.commit();
+                entry++;
+                continue;
+              }
+
+              mutex_exit(block_mutex);
+
+            } else if (buf_flush_ready_for_flush(bpage,
+                                                 BUF_FLUSH_SINGLE_PAGE)) {
+              /* Block is ready for flush. Try and dispatch an IO
+              request. We'll put it on free list in IO completion
+              routine if it is not buffer fixed. The following call
+              will release the buffer pool and block mutex.
+
+              Note: There is no guarantee that this page has actually
+              been freed, only that it has been flushed to disk */
+              // mutex_enter(&buf_pool->flush_state_mutex);
+
+              // buf_page_set_io_fix(bpage, BUF_IO_WRITE);
+
+              if (buf_flush_page(buf_pool, bpage, BUF_FLUSH_SINGLE_PAGE,
+                                 true)) {
+                // ib::info() << "[buf_my_page_check_thread] page_id=" <<
+                // page_id << " FLUSH "; entry->second.first = false; //
+                // 更新为不在buf中 flush中会更新
+                mtr.commit();
+                entry++;
+                // mutex_exit(&buf_pool->flush_state_mutex);
+                continue;
+              }
+              // mutex_exit(&buf_pool->flush_state_mutex);
+
+              // buf_page_io_complete(bpage, true);
+
+              mutex_exit(block_mutex);
+            } else {
+              ib::info() << "[buf_my_page_check_thread] page_id=" << page_id
+                         << " buf_flush_ready_for_flush failed, erase from map";
+              // entry = my_page_check_map.erase(entry);
+              mutex_exit(block_mutex);
+              // mutex_exit(&buf_pool->LRU_list_mutex);
+              // mtr.commit();
+              // continue;
+            }
+            ut_ad(!mutex_own(block_mutex));
+          }
+          mutex_exit(&buf_pool->LRU_list_mutex);
+        } else {
+          buf_pool_t *buf_pool = buf_pool_get(page_id);
+          buf_block_t *buf_block = buf_page_get_gen(
+              page_id, page_size, RW_S_LATCH, nullptr,
+              Page_fetch::POSSIBLY_FREED, UT_LOCATION_HERE, &mtr);
+          mutex_enter(&buf_pool->LRU_list_mutex);
+          ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
+          buf_page_t *bpage = &buf_block->page;
+          // buf_block_unfix(bpage);理论上不需要这个使其释放  不管脏页干净页
+          // mtr提交时会释放将其-1；
+          auto block_mutex = buf_page_get_mutex(bpage);
+          mutex_enter(block_mutex);
+          // 获取 buffer pool 和页面
+          if (buf_block->page.is_dirty()) {
+            {
+              std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+              ib::info() << "[buf_my_page_check_thread] page_id=" << page_id
+                         << " DIRTY";
+              auto it = my_page_check_map.find(page_id);
+              if (it != my_page_check_map.end()) {
+                it->second.first = true; // 更新为在buf中
+              }
+            }
+          } else {
+            bool is_corrupted;
+            BlockReporter reporter =
+                BlockReporter(true, buf_block->frame, page_size,
+                              fsp_is_checksum_disabled(page_id.space()));
+            is_corrupted = reporter.is_corrupted();
+
+            ut_ad(!is_corrupted);
+
+            is_corrupted =
+                reporter.is_corrupted_double_check(entry->second.second);
+
+            ut_ad(!is_corrupted);
+            // if (is_corrupted) {
+            //   ib::warn() << "[buf_my_page_check_thread] page_id=" << page_id
+            //               << " is corrupted";
+            // } else {
+            //   ib::info() << "[buf_my_page_check_thread] page_id=" << page_id
+            //               << " is not corrupted";
+            // }
+            mutex_exit(&buf_pool->LRU_list_mutex);
+            entry = my_page_check_map_copy.erase(entry);
+            {
+              std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+              my_page_check_map.erase(page_id);
+            }
+            mutex_exit(block_mutex);
+            mtr.commit();
+            continue;
+          }
+          mutex_exit(&buf_pool->LRU_list_mutex);
+          mutex_exit(block_mutex);
+
+          // entry->second.first = true; // 更新为在buf中
+          // if (buf_block->frame) {
+          //   // // 重新计算crc32
+          //   uint32_t new_crc = buf_calc_page_crc32(buf_block->frame);
+          //   uint32_t new_page_crc =
+
+          //   if (new_crc != old_crc) {
+          //     ib::info() << "[buf_my_page_check_thread] page_id=" << page_id
+          //                 << " CRC changed! old=" << old_crc << " new=" <<
+          //                 new_crc;
+          //   } else {
+          //     ib::info() << "[buf_my_page_check_thread] page_id=" << page_id
+          //                 << " CRC OK: " << new_crc;
+          //   }
+          //   // 更新map中的crc
+          //   entry.second = new_crc;
+          //   //
+          //   buf_page_print(buf_block->frame,page_size,BUF_PAGE_PRINT_NO_FULL
+          //   | BUF_PAGE_PRINT_NO_CRASH);
+          // } else {
+          //   ib::warn() << "[buf_my_page_check_thread] page_id=" << page_id
+          //               << " frame is null";
+          // }
+        }
+
+        mtr.commit();
+        entry++;
+      }
+    }
+#else
+    {
+      std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+      ib::info() << "[buf_my_page_check_thread] round=" << round++;
+      for (auto entry = my_page_check_map.begin();
+           entry != my_page_check_map.end();) {
+        // 对每个page 起一个mtr 执行操作
+        mtr_t mtr;
+        mtr.start();
+        const page_id_t &page_id = entry->first;
+        bool in_buf = entry->second.first;
+
+        bool found;
+        const page_size_t page_size(
+            fil_space_get_page_size(page_id.space(), &found));
+        if (!found) {
+          ib::warn() << "[buf_my_page_check_thread] page_id=" << page_id
+                     << " space not found";
+        }
+
+        if (in_buf) {
+          buf_pool_t *buf_pool = buf_pool_get(page_id);
+
+          // 另起一个临时mtr用于获取页面，避免用原mtr调用buf_page_get_gen时会增加buf_fix_count等
+          // 影响后续操作
+          mtr_t page_get_mtr;
+          page_get_mtr.start();
+          buf_block_t *buf_block = buf_page_get_gen(
+              page_id, page_size, RW_NO_LATCH, nullptr,
+              Page_fetch::POSSIBLY_FREED, UT_LOCATION_HERE, &page_get_mtr);
+          mutex_enter(&buf_pool->LRU_list_mutex);
+          ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
+          page_get_mtr.commit();
+
+          if (buf_block->page.was_stale()) {
+            ib::info() << "[buf_my_page_check_thread] page_id=" << page_id
+                       << " is stale, erase from map";
+            entry = my_page_check_map.erase(entry);
+            mtr.commit();
+            mutex_exit(&buf_pool->LRU_list_mutex);
+            continue;
+          } else {
+            buf_page_t *bpage = &buf_block->page;
+            auto block_mutex = buf_page_get_mutex(bpage);
+            mutex_enter(block_mutex);
+
+            // 如果在buffer中，且是个干净页，直接淘汰，无需刷脏
+            if (buf_flush_ready_for_replace(bpage)) {
+              if (buf_LRU_free_page(bpage, true)) {
+                ib::info() << "[buf_my_page_check_thread] page_id=" << page_id
+                           << " FREE";
+                entry->second.first = false;
+                mtr.commit();
+                entry++;
+                continue;
+              }
+              mutex_exit(block_mutex);
+            } else if (buf_flush_ready_for_flush(bpage,
+                                                 BUF_FLUSH_SINGLE_PAGE)) {
+              // 如果是脏页，则刷脏并淘汰
+              if (buf_flush_page(buf_pool, bpage, BUF_FLUSH_SINGLE_PAGE,
+                                 true)) {
+                ib::info() << "[buf_my_page_check_thread] page_id=" << page_id
+                           << " FLUSH ";
+                entry->second.first = false; // 更新为不在buf中 flush中会更新
+                mtr.commit();
+                entry++;
+                continue;
+              }
+
+              mutex_exit(block_mutex);
+            } else {
+              ib::info() << "[buf_my_page_check_thread] page_id=" << page_id
+                         << " buf_flush_ready_for_flush failed, erase from map";
+              mutex_exit(block_mutex);
+            }
+            ut_ad(!mutex_own(block_mutex));
+          }
+          mutex_exit(&buf_pool->LRU_list_mutex);
+        } else {
+          // 如果不在buffer中，则获取页面并进行check
+          buf_pool_t *buf_pool = buf_pool_get(page_id);
+          buf_block_t *buf_block = buf_page_get_gen(
+              page_id, page_size, RW_NO_LATCH, nullptr,
+              Page_fetch::POSSIBLY_FREED, UT_LOCATION_HERE, &mtr);
+
+          mutex_enter(&buf_pool->LRU_list_mutex);
+          ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
+
+          buf_page_t *bpage = &buf_block->page;
+
+          auto block_mutex = buf_page_get_mutex(bpage);
+          mutex_enter(block_mutex);
+
+          // 此处获取到的页面可能不是第一次从磁盘中读取，而是已经被业务线程读写过的，实际上已经是个脏页
+          if (buf_block->page.is_dirty()) {
+            entry->second.first = true; // 更新为在buf中
+            ib::info() << "[buf_my_page_check_thread] page_id=" << page_id
+                       << " DIRTY";
+          } else {
+            bool is_corrupted;
+            BlockReporter reporter =
+                BlockReporter(true, buf_block->frame, page_size,
+                              fsp_is_checksum_disabled(page_id.space()));
+            // 读取后做校验
+            is_corrupted = reporter.is_corrupted();
+
+            ut_ad(!is_corrupted);
+
+            // 增加和临时保存的checksum的校验
+            is_corrupted =
+                reporter.is_corrupted_double_check(entry->second.second);
+
+            ut_ad(!is_corrupted);
+            // if (is_corrupted) {
+            //   ib::warn() << "[buf_my_page_check_thread] page_id=" << page_id
+            //               << " is corrupted";
+            // } else {
+            //   ib::info() << "[buf_my_page_check_thread] page_id=" << page_id
+            //               << " is not corrupted";
+            // }
+            mutex_exit(&buf_pool->LRU_list_mutex);
+            entry = my_page_check_map.erase(entry);
+            mutex_exit(block_mutex);
+            mtr.commit();
+            continue;
+          }
+          mutex_exit(&buf_pool->LRU_list_mutex);
+          mutex_exit(block_mutex);
+        }
+        mtr.commit();
+        entry++;
+      }
+    }
+#endif
+
+    std::this_thread::sleep_for(std::chrono::duration<double>(2.2));
+  }
+}
 /** Worker thread of page_cleaner. */
 static void buf_flush_page_cleaner_thread() {
 #ifdef UNIV_LINUX
@@ -3608,24 +3992,24 @@ static void buf_flush_page_cleaner_thread() {
 void buf_flush_fsync() {
 #ifdef _WIN32
   switch (srv_win_file_flush_method) {
-    case SRV_WIN_IO_UNBUFFERED:
-      break;
-    case SRV_WIN_IO_NORMAL:
-      fil_flush_file_spaces();
-      break;
+  case SRV_WIN_IO_UNBUFFERED:
+    break;
+  case SRV_WIN_IO_NORMAL:
+    fil_flush_file_spaces();
+    break;
   }
 #else  /* !_WIN32 */
   switch (srv_unix_file_flush_method) {
-    case SRV_UNIX_NOSYNC:
-      break;
-    case SRV_UNIX_O_DSYNC:
-      /* O_SYNC is respected only for redo files and we need to
-      flush data files here. For details look inside os0file.cc. */
-    case SRV_UNIX_FSYNC:
-    case SRV_UNIX_LITTLESYNC:
-    case SRV_UNIX_O_DIRECT:
-    case SRV_UNIX_O_DIRECT_NO_FSYNC:
-      fil_flush_file_spaces();
+  case SRV_UNIX_NOSYNC:
+    break;
+  case SRV_UNIX_O_DSYNC:
+    /* O_SYNC is respected only for redo files and we need to
+    flush data files here. For details look inside os0file.cc. */
+  case SRV_UNIX_FSYNC:
+  case SRV_UNIX_LITTLESYNC:
+  case SRV_UNIX_O_DIRECT:
+  case SRV_UNIX_O_DIRECT_NO_FSYNC:
+    fil_flush_file_spaces();
   }
 #endif /* _WIN32 */
 }

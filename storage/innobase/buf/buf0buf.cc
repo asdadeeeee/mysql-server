@@ -2979,7 +2979,7 @@ This high-level function can be used to prevent an important page from
 slipping out of the buffer pool. The page must be fixed to the buffer pool.
 @param[in,out]  bpage   buffer block of a file page */
 static void buf_page_make_young_if_needed(buf_page_t *bpage) {
-  ut_ad(!mutex_own(&buf_pool_from_bpage(bpage)->LRU_list_mutex));
+  ut_ad(!mutex_own(&buf_pool_from_bpage(bpage)->LRU_list_mutex)); 
   ut_ad(bpage->buf_fix_count > 0);
   ut_a(buf_page_in_file(bpage));
 
@@ -5741,6 +5741,20 @@ bool buf_page_io_complete(buf_page_t *bpage, bool evict) {
       if (has_LRU_mutex) {
         mutex_exit(&buf_pool->LRU_list_mutex);
       }
+
+      // mark page whether in buf
+      if(my_page_check_thread_id != std::this_thread::get_id()){
+        std::lock_guard<std::mutex> lock(my_page_check_map_mutex); 
+        auto it = my_page_check_map.find(bpage->id);
+        if(it!= my_page_check_map.end()) {
+          if(evict){
+            it->second.first = false; // mark the page not in buf
+          }else{
+            it->second.first = true; // mark the page in buf
+          }
+        }
+      }
+
 
       break;
 
