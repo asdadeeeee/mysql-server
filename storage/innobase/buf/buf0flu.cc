@@ -1174,7 +1174,7 @@ void buf_flush_init_for_writing(const buf_block_t *block, byte *page,
   if (block != nullptr) {
     // 记录该页对应的checksum
     if (my_page_check_thread_id != std::this_thread::get_id()) {
-      std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+      // std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
       my_page_check_map[block->get_page_id()] = {true, checksum};
     } else {
       // 如果是check线程，则已经加过锁，无需加锁
@@ -3940,13 +3940,13 @@ static void buf_my_page_check_thread() {
                 reporter.is_corrupted_double_check(entry->second.second);
 
             ut_ad(!is_corrupted);
-            // if (is_corrupted) {
-            //   ib::warn() << "[buf_my_page_check_thread] page_id=" << page_id
-            //               << " is corrupted";
-            // } else {
-            //   ib::info() << "[buf_my_page_check_thread] page_id=" << page_id
-            //               << " is not corrupted";
-            // }
+            if (is_corrupted) {
+              ib::warn() << "[buf_my_page_check_thread] page_id=" << page_id
+                          << " is corrupted";
+            } else {
+              ib::info() << "[buf_my_page_check_thread] page_id=" << page_id
+                          << " is not corrupted";
+            }
             mutex_exit(&buf_pool->LRU_list_mutex);
             entry = my_page_check_map.erase(entry);
             mutex_exit(block_mutex);

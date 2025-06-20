@@ -5741,26 +5741,25 @@ bool buf_page_io_complete(buf_page_t *bpage, bool evict) {
       if (has_LRU_mutex) {
         mutex_exit(&buf_pool->LRU_list_mutex);
       }
-
-      // mark page whether in buf
-      if(my_page_check_thread_id != std::this_thread::get_id()){
-        std::lock_guard<std::mutex> lock(my_page_check_map_mutex); 
-        auto it = my_page_check_map.find(bpage->id);
-        if(it!= my_page_check_map.end()) {
-          if(evict){
-            it->second.first = false; // mark the page not in buf
-          }else{
-            it->second.first = true; // mark the page in buf
-          }
-        }
-      }
-
-
       break;
 
     default:
       ut_error;
   }
+
+  // mark page whether in buf
+  if(my_page_check_thread_id != std::this_thread::get_id()){
+    // std::lock_guard<std::mutex> lock(my_page_check_map_mutex); 
+    auto it = my_page_check_map.find(bpage->id);
+    if(it!= my_page_check_map.end()) {
+      if(evict){
+        it->second.first = false; // mark the page not in buf
+      }else{
+        it->second.first = true; // mark the page in buf
+      }
+    }
+  }
+
 
   DBUG_PRINT("ib_buf", ("%s page " UINT32PF ":" UINT32PF,
                         io_type == BUF_IO_READ ? "read" : "wrote",
