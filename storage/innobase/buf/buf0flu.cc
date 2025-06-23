@@ -80,6 +80,9 @@ std::map<page_id_t, std::pair<bool, uint32_t>> my_page_check_map;
 std::mutex my_page_check_map_mutex;
 std::thread::id my_page_check_thread_id{};
 
+std::map<page_id_t,  uint32_t> my_page_check_map_v2;
+std::mutex my_page_check_map_mutex_v2;
+
 static const int buf_flush_page_cleaner_priority = -20;
 #endif /* UNIV_LINUX */
 
@@ -1171,14 +1174,24 @@ void buf_flush_init_for_writing(const buf_block_t *block, byte *page,
 
   mach_write_to_4(page + UNIV_PAGE_SIZE - FIL_PAGE_END_LSN_OLD_CHKSUM,
                   checksum);
+  // if (block != nullptr) {
+  //   // 记录该页对应的checksum
+  //   if (my_page_check_thread_id != std::this_thread::get_id()) {
+  //     std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+  //     my_page_check_map[block->get_page_id()] = {true, checksum};
+  //   } else {
+  //     // 如果是check线程，则已经加过锁，无需加锁
+  //     my_page_check_map[block->get_page_id()] = {true, checksum};
+  //   }
+  // }
   if (block != nullptr) {
     // 记录该页对应的checksum
     if (my_page_check_thread_id != std::this_thread::get_id()) {
-      // std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
-      my_page_check_map[block->get_page_id()] = {true, checksum};
+      std::lock_guard<std::mutex> lock(my_page_check_map_mutex_v2);
+      my_page_check_map_v2[block->get_page_id()] = checksum;
     } else {
       // 如果是check线程，则已经加过锁，无需加锁
-      my_page_check_map[block->get_page_id()] = {true, checksum};
+      my_page_check_map_v2[block->get_page_id()] = checksum;
     }
   }
 }
@@ -3937,7 +3950,7 @@ static void buf_my_page_check_thread() {
 
             // 增加和临时保存的checksum的校验
             is_corrupted =
-                reporter.is_corrupted_double_check(entry->second.second);
+                reporter.is_corrupted_double_check_v2(entry->second.second);
 
             ut_ad(!is_corrupted);
             if (is_corrupted) {

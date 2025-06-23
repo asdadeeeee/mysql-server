@@ -47,6 +47,8 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "mem0mem.h"
 #include "my_dbug.h"
 #include "page0size.h"
+#include <cstdint>
+#include <mutex>
 #ifndef UNIV_HOTBACKUP
 #include "btr0sea.h"
 #include "buf0buddy.h"
@@ -5565,11 +5567,17 @@ bool buf_page_io_complete(buf_page_t *bpage, bool evict) {
     /* From version 3.23.38 up we store the page checksum
     to the 4 first bytes of the page end lsn field */
     bool is_corrupted;
-    {
+    { 
+      std::lock_guard<std::mutex> lock(my_page_check_map_mutex_v2);
       BlockReporter reporter =
           BlockReporter(true, frame, bpage->size,
                         fsp_is_checksum_disabled(bpage->id.space()));
-      is_corrupted = reporter.is_corrupted();
+      auto it = my_page_check_map_v2.find(bpage->id);
+      if(it != my_page_check_map_v2.end()){
+        uint32_t checksum = it->second;
+        is_corrupted = reporter.is_corrupted_double_check_v2(checksum);
+        my_page_check_map_v2.erase(it);
+      }
     }
 
 #ifdef UNIV_LINUX

@@ -95,8 +95,9 @@ class BlockReporter {
   @retval       false   if page is not corrupt */
   [[nodiscard]] bool is_corrupted() const;
 
-  [[nodiscard]] bool is_corrupted_double_check(uint32_t check_sum) const;
+  [[nodiscard]] [[maybe_unused]] bool is_corrupted_double_check(uint32_t check_sum) const;
 
+  [[nodiscard]] bool is_corrupted_double_check_v2(uint32_t check_sum) const;
   /** Checks if a page is encrypted.
   @retval       true    if page is encrypted
   @retval       false   if page is not encrypted */
