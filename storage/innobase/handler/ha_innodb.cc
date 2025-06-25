@@ -865,8 +865,10 @@ static PSI_thread_info all_innodb_threads[] = {
     PSI_THREAD_KEY(page_flush_thread, "ib_pg_flush", 0, 0, PSI_DOCUMENT_ME),
     PSI_THREAD_KEY(page_flush_coordinator_thread, "ib_pg_flush_co",
                    PSI_FLAG_SINGLETON, 0, PSI_DOCUMENT_ME),
+    #ifdef use_my_page_check
     PSI_THREAD_KEY(my_page_check_thread, "ib_my_pg_check", 
                    PSI_FLAG_SINGLETON, 0, PSI_DOCUMENT_ME),
+    #endif /* use_my_page_check */
     PSI_THREAD_KEY(fts_optimize_thread, "ib_fts_opt", PSI_FLAG_SINGLETON, 0,
                    PSI_DOCUMENT_ME),
     PSI_THREAD_KEY(fts_parallel_merge_thread, "ib_fts_merge", 0, 0,

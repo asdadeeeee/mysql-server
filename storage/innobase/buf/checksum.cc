@@ -556,7 +556,7 @@ bool BlockReporter::is_corrupted_double_check_v2(uint32_t check_sum) const {
   if (check_sum != checksum_field1) {
     return true;
   }
-  ib::info() << " page_id= " << page_id << " not corrupted ";
+  // ib::info()  << page_id << " not corrupted ";
 
 
   switch (curr_algo) {

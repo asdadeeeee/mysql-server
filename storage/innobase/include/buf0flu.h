@@ -37,13 +37,14 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "univ.i"
 #include "ut0byte.h"
 #include <thread>
+#define  use_my_page_check 
 
-extern std::map<page_id_t, std::pair<bool,uint32_t>> my_page_check_map;
-extern std::mutex my_page_check_map_mutex;
+#ifdef use_my_page_check
 extern std::thread::id my_page_check_thread_id;
 
-extern std::map<page_id_t, uint32_t> my_page_check_map_v2;
-extern std::mutex my_page_check_map_mutex_v2;
+extern std::map<page_id_t, uint32_t> my_page_check_map;
+extern std::mutex my_page_check_map_mutex;
+#endif /* use_my_page_check */
 
 #ifndef UNIV_HOTBACKUP
 /** Checks if the page_cleaner is in active state. */
@@ -206,7 +207,9 @@ void buf_flush_page_cleaner_disabled_debug_update(THD *thd, SYS_VAR *var,
 /** Initialize page_cleaner.  */
 void buf_flush_page_cleaner_init();
 
+#ifdef use_my_page_check
 void buf_my_page_check_init();
+#endif /* use_my_page_check */
 
 /** Wait for any possible LRU flushes that are in progress to end. */
 void buf_flush_wait_LRU_batch_end();

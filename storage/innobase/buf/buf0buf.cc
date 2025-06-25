@@ -5568,16 +5568,30 @@ bool buf_page_io_complete(buf_page_t *bpage, bool evict) {
     to the 4 first bytes of the page end lsn field */
     bool is_corrupted;
     { 
-      std::lock_guard<std::mutex> lock(my_page_check_map_mutex_v2);
       BlockReporter reporter =
           BlockReporter(true, frame, bpage->size,
                         fsp_is_checksum_disabled(bpage->id.space()));
-      auto it = my_page_check_map_v2.find(bpage->id);
-      if(it != my_page_check_map_v2.end()){
-        uint32_t checksum = it->second;
-        is_corrupted = reporter.is_corrupted_double_check_v2(checksum);
-        my_page_check_map_v2.erase(it);
+      #ifdef use_my_page_check
+      uint32_t checksum = 0;
+      bool in_map = false;
+      {
+        std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+        auto it = my_page_check_map.find(bpage->id);
+        if(it != my_page_check_map.end()){
+          checksum = it->second;  
+          my_page_check_map.erase(it);
+          in_map = true;
+        }
       }
+      if(in_map){
+        is_corrupted = reporter.is_corrupted_double_check_v2(checksum);
+      }
+      else {
+        is_corrupted = reporter.is_corrupted();
+      }
+      #else
+      is_corrupted = reporter.is_corrupted();
+      #endif /* use_my_page_check */
     }
 
 #ifdef UNIV_LINUX
@@ -5754,20 +5768,6 @@ bool buf_page_io_complete(buf_page_t *bpage, bool evict) {
     default:
       ut_error;
   }
-
-  // mark page whether in buf
-  if(my_page_check_thread_id != std::this_thread::get_id()){
-    // std::lock_guard<std::mutex> lock(my_page_check_map_mutex); 
-    auto it = my_page_check_map.find(bpage->id);
-    if(it!= my_page_check_map.end()) {
-      if(evict){
-        it->second.first = false; // mark the page not in buf
-      }else{
-        it->second.first = true; // mark the page in buf
-      }
-    }
-  }
-
 
   DBUG_PRINT("ib_buf", ("%s page " UINT32PF ":" UINT32PF,
                         io_type == BUF_IO_READ ? "read" : "wrote",
