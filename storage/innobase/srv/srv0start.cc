@@ -1824,7 +1824,9 @@ dberr_t srv_start(bool create_new_db) {
   intrinsic table operations. */
   buf_flush_page_cleaner_init();
 
+  #ifdef use_my_page_check
   buf_my_page_check_init();
+  #endif /* use_my_page_check */
   
   srv_start_state_set(SRV_START_STATE_IO);
 

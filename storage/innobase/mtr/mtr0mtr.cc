@@ -334,14 +334,6 @@ struct Add_dirty_blocks_to_flush_list {
 
     block = reinterpret_cast<buf_block_t *>(slot->object);
 
-    // // 获取checksum
-    // const auto checksum_field1 = mach_read_from_4(block->frame + FIL_PAGE_SPACE_OR_CHKSUM);
-    // const auto checksum_field2 = mach_read_from_4(block->frame + block->page.size.logical() - FIL_PAGE_END_LSN_OLD_CHKSUM);
-
-    // // checksum 有两个field字段 应该相等 map只存一个
-    // ut_ad(checksum_field1 == checksum_field2);
-    // my_page_check_map.insert({block->get_page_id(), {true, checksum_field1}});
-
     buf_flush_note_modification(block, m_start_lsn, m_end_lsn,
                                 m_flush_observer);
 #endif /* !UNIV_HOTBACKUP */

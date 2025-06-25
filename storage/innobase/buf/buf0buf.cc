@@ -47,6 +47,8 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "mem0mem.h"
 #include "my_dbug.h"
 #include "page0size.h"
+#include <cstdint>
+#include <mutex>
 #ifndef UNIV_HOTBACKUP
 #include "btr0sea.h"
 #include "buf0buddy.h"
@@ -5565,11 +5567,31 @@ bool buf_page_io_complete(buf_page_t *bpage, bool evict) {
     /* From version 3.23.38 up we store the page checksum
     to the 4 first bytes of the page end lsn field */
     bool is_corrupted;
-    {
+    { 
       BlockReporter reporter =
           BlockReporter(true, frame, bpage->size,
                         fsp_is_checksum_disabled(bpage->id.space()));
+      #ifdef use_my_page_check
+      uint32_t checksum = 0;
+      bool in_map = false;
+      {
+        std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+        auto it = my_page_check_map.find(bpage->id);
+        if(it != my_page_check_map.end()){
+          checksum = it->second;  
+          my_page_check_map.erase(it);
+          in_map = true;
+        }
+      }
+      if(in_map){
+        is_corrupted = reporter.is_corrupted_double_check_v2(checksum);
+      }
+      else {
+        is_corrupted = reporter.is_corrupted();
+      }
+      #else
       is_corrupted = reporter.is_corrupted();
+      #endif /* use_my_page_check */
     }
 
 #ifdef UNIV_LINUX
@@ -5746,20 +5768,6 @@ bool buf_page_io_complete(buf_page_t *bpage, bool evict) {
     default:
       ut_error;
   }
-
-  // mark page whether in buf
-  if(my_page_check_thread_id != std::this_thread::get_id()){
-    // std::lock_guard<std::mutex> lock(my_page_check_map_mutex); 
-    auto it = my_page_check_map.find(bpage->id);
-    if(it!= my_page_check_map.end()) {
-      if(evict){
-        it->second.first = false; // mark the page not in buf
-      }else{
-        it->second.first = true; // mark the page in buf
-      }
-    }
-  }
-
 
   DBUG_PRINT("ib_buf", ("%s page " UINT32PF ":" UINT32PF,
                         io_type == BUF_IO_READ ? "read" : "wrote",

@@ -478,7 +478,7 @@ bool BlockReporter::is_corrupted() const {
 
   ut_error;
 }
-bool BlockReporter::is_corrupted_double_check(uint32_t check_sum) const {
+bool BlockReporter::is_corrupted_double_check_v2(uint32_t check_sum) const {
   /* This function should be used for unencrypted pages. During recovery it is
   possible that this function is called for encrypted pages, when decryption
   failed. So report it as corrupted. */
@@ -556,6 +556,8 @@ bool BlockReporter::is_corrupted_double_check(uint32_t check_sum) const {
   if (check_sum != checksum_field1) {
     return true;
   }
+  // ib::info()  << page_id << " not corrupted ";
+
 
   switch (curr_algo) {
     case SRV_CHECKSUM_ALGORITHM_CRC32:
