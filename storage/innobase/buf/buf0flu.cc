@@ -30,9 +30,12 @@ this program; if not, write to the Free Software Foundation, Inc.,
  Created 11/11/1995 Heikki Tuuri
  *******************************************************/
 
+#include "btr0btr.h"
 #include "buf0types.h"
+#include "dict0dict.h"
 #include "mtr0mtr.h"
 #include "ut0dbg.h"
+#include "ut0mutex.h"
 #include <cstdint>
 #include <math.h>
 #include <my_dbug.h>
@@ -244,7 +247,9 @@ As of now we'll have only one coordinator. */
 static void buf_flush_page_coordinator_thread();
 
 #ifdef use_my_page_check
-static void buf_my_page_check_thread();
+[[maybe_unused]] static void buf_my_page_check_thread();
+
+static void buf_my_page_check_validate_thread();
 #endif
 /** Worker thread of page_cleaner. */
 static void buf_flush_page_cleaner_thread();
@@ -2901,7 +2906,7 @@ void buf_flush_page_cleaner_init() {
 #ifdef use_my_page_check
 void buf_my_page_check_init() {
   srv_threads.m_my_page_checker = os_thread_create(
-      /* key */ my_page_check_thread_key, 0, buf_my_page_check_thread);
+      /* key */ my_page_check_thread_key, 0, buf_my_page_check_validate_thread);
   srv_threads.m_my_page_checker.start();
 }
 #endif /* use_my_page_check */
@@ -3628,6 +3633,91 @@ thread_exit:
 }
 
 #ifdef use_my_page_check
+
+static void buf_my_page_check_validate_thread() {
+  ib::info(ER_IB_MSG_1114) << "!!!!! [buf_my_page_check_thread] BEGIN !!!!!";
+  my_page_check_thread_id = std::this_thread::get_id();
+  std::this_thread::sleep_for(std::chrono::seconds(30));
+  uint64_t round = 0;
+  std::map<page_id_t,  uint32_t>  my_page_check_map_v2_copy;
+  while (srv_shutdown_state.load() < SRV_SHUTDOWN_FLUSH_PHASE) {
+    ib::info() << "[buf_my_page_check_thread] round=" << round++;
+    my_page_check_map_v2_copy.clear();
+    {
+      std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+      my_page_check_map_v2_copy = my_page_check_map;
+      ib::info() << "[buf_my_page_check_thread] my_page_check_map size = "
+               << (my_page_check_map.size() * sizeof(std::pair<const page_id_t, uint32_t>) / 1024.0)
+               << " KB";
+    }
+      
+
+    for (auto entry = my_page_check_map_v2_copy.begin();  entry != my_page_check_map_v2_copy.end();entry++) {
+      // 对每个page 起一个mtr 执行操作
+      mtr_t mtr;
+      mtr.start();
+      const page_id_t &page_id = entry->first;
+
+      bool found;
+      const page_size_t page_size(
+          fil_space_get_page_size(page_id.space(), &found));
+      if (!found) {
+        ib::warn() << "[buf_my_page_check_thread] page_id=" << page_id
+                    << " space not found";
+      }
+      // buf_pool_t *buf_pool = buf_pool_get(page_id);
+
+      // 另起一个临时mtr用于获取页面，避免用原mtr调用buf_page_get_gen时会增加buf_fix_count等
+      // 影响后续操作
+      // mtr_t page_get_mtr;
+      // page_get_mtr.start();
+      // 有可能是直接从bp中获取 而不是从磁盘读取
+      buf_block_t *buf_block = buf_page_get_gen(
+          page_id, page_size, RW_S_LATCH, nullptr,
+          Page_fetch::POSSIBLY_FREED, UT_LOCATION_HERE, &mtr);
+
+      // page_get_mtr.commit();
+
+      
+
+      buf_page_t *bpage = &buf_block->page;
+      auto block_mutex = buf_page_get_mutex(bpage);
+      mutex_enter(block_mutex);
+      if (buf_block->get_page_type() == FIL_PAGE_INDEX ) {
+          page_t *page = buf_block_get_frame(buf_block);
+          space_index_t space_idx_id = btr_page_get_index_id(page);
+          index_id_t idx_id(page_id.space(), space_idx_id);
+          dict_sys_mutex_enter();
+          const dict_index_t *index_const = dict_index_find(idx_id);
+          if (index_const != nullptr) {
+              dict_index_t *index = const_cast<dict_index_t *>(index_const);
+              ut_ad(page_validate(page, index));
+              // if (page_validate(page, index)) {
+              //     // 校验通过
+              //     ib::info() << "Page validation passed for " << page_id << ", index_id=" << idx_id;
+              // } else {
+              //     // 校验失败
+              //     ib::warn() << "Page validation failed for " << page_id<< ", index_id=" << idx_id;
+              // }
+          } else {
+              ib::warn() << "dict_index_find failed for index_id=" << idx_id;
+          }
+          dict_sys_mutex_exit();
+      }
+
+      {
+        std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+        my_page_check_map.erase(page_id);
+      }
+      mutex_exit(block_mutex);
+      mtr.commit();
+
+    }
+
+    // 每次操作完毕后间隔时间 （可能影响initialize时间）
+    std::this_thread::sleep_for(std::chrono::duration<double>(31.2));
+  }
+}
 static void buf_my_page_check_thread() {
   ib::info(ER_IB_MSG_1114) << "!!!!! [buf_my_page_check_thread] BEGIN !!!!!";
   my_page_check_thread_id = std::this_thread::get_id();

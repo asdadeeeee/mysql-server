@@ -5571,27 +5571,28 @@ bool buf_page_io_complete(buf_page_t *bpage, bool evict) {
       BlockReporter reporter =
           BlockReporter(true, frame, bpage->size,
                         fsp_is_checksum_disabled(bpage->id.space()));
-      #ifdef use_my_page_check
-      uint32_t checksum = 0;
-      bool in_map = false;
-      {
-        std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
-        auto it = my_page_check_map.find(bpage->id);
-        if(it != my_page_check_map.end()){
-          checksum = it->second;  
-          my_page_check_map.erase(it);
-          in_map = true;
-        }
-      }
-      if(in_map){
-        is_corrupted = reporter.is_corrupted_double_check_v2(checksum);
-      }
-      else {
-        is_corrupted = reporter.is_corrupted();
-      }
-      #else
+      // #ifdef use_my_page_check
+      // uint32_t checksum = 0;
+      // bool in_map = false;
+      // {
+      //   std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+      //   auto it = my_page_check_map.find(bpage->id);
+      //   if(it != my_page_check_map.end()){
+      //     checksum = it->second;  
+      //     my_page_check_map.erase(it);
+      //     in_map = true;
+      //   }
+      // }
+      // if(in_map){
+      //   is_corrupted = reporter.is_corrupted_double_check_v2(checksum);
+      // }
+      // else {
+      //   is_corrupted = reporter.is_corrupted();
+      // }
+      // #else
+      // is_corrupted = reporter.is_corrupted();
+      // #endif /* use_my_page_check */
       is_corrupted = reporter.is_corrupted();
-      #endif /* use_my_page_check */
     }
 
 #ifdef UNIV_LINUX
