@@ -34,7 +34,9 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "buf0types.h"
 #include "dict0dict.h"
 #include "mtr0mtr.h"
+#include "row0sel.h"
 #include "ut0dbg.h"
+#include "ut0log.h"
 #include "ut0mutex.h"
 #include <cstdint>
 #include <math.h>
@@ -72,6 +74,8 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "trx0sys.h"
 #include "ut0byte.h"
 #include "ut0stage.h"
+#include "row0mysql.h"
+#include "ha_innodb.h"
 
 #ifdef UNIV_LINUX
 /* include defs for CPU time priority settings */
@@ -1186,7 +1190,11 @@ void buf_flush_init_for_writing(const buf_block_t *block, byte *page,
   mach_write_to_4(page + UNIV_PAGE_SIZE - FIL_PAGE_END_LSN_OLD_CHKSUM,
                   checksum);
   #ifdef  use_my_page_check 
-  if (block != nullptr) {
+  if (block != nullptr 
+      && block->get_page_id().space() != 0xFFFFFFF0UL
+      && block->get_page_id().space() != 0xFFFFFFFF
+      && block->get_page_id().space() != 0xFFFFFFFE
+      && block->get_page_id().space() != 0xFFFFFFFD) {
     // 记录该页对应的checksum
     if (my_page_check_thread_id != std::this_thread::get_id()) {
       std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
@@ -3633,7 +3641,127 @@ thread_exit:
 }
 
 #ifdef use_my_page_check
+bool page_check_validate_by_row_search(const page_id_t &page_id,int &count){
+  bool valid = true;
+  mtr_t mtr;
+  mtr.start();
+  bool found;
+  const page_size_t page_size(fil_space_get_page_size(page_id.space(), &found));
+  if (!found) {
+    ib::warn() << "[buf_my_page_check_thread] page_id=" << page_id
+                << " space not found";
+  }
+  buf_block_t *buf_block = buf_page_get_gen(page_id, page_size, RW_S_LATCH, nullptr,
+    Page_fetch::POSSIBLY_FREED, UT_LOCATION_HERE, &mtr);
 
+  // buf_page_t *bpage = &buf_block->page;
+  // auto block_mutex = buf_page_get_mutex(bpage);
+  // mutex_enter(block_mutex);
+  if (buf_block->get_page_type() == FIL_PAGE_INDEX ) {
+      page_t *page = buf_block_get_frame(buf_block);
+      space_index_t space_idx_id = btr_page_get_index_id(page);
+      index_id_t idx_id(page_id.space(), space_idx_id);
+      dict_sys_mutex_enter();
+      const dict_index_t *index_const = dict_index_find(idx_id);
+
+      if (index_const != nullptr && !page_is_empty(page)) {
+          dict_index_t *index = const_cast<dict_index_t *>(index_const);
+          dict_table_t *table = index->table;
+          table->acquire_with_lock();
+          row_prebuilt_t *m_prebuilt = row_create_prebuilt(table,256);
+          trx_t *trx;
+          trx = trx_allocate_for_background();
+
+          m_prebuilt->trx = trx;
+          m_prebuilt->trx->op_info = "my buf page validate";
+          m_prebuilt->trx->isolation_level = TRX_ISO_REPEATABLE_READ;
+
+          ha_innobase handler(nullptr,nullptr);
+          m_prebuilt->m_mysql_handler=&handler;
+
+
+          /* Instead of invoking change_active_index(), set up
+          a dummy template for non-locking reads, disabling
+          access to the clustered index. */
+          m_prebuilt->index = index;
+
+          m_prebuilt->index_usable = m_prebuilt->index->is_usable(m_prebuilt->trx);
+
+          if (!m_prebuilt->index_usable) {
+
+            ib::warn() << "[buf_my_page_check_thread] m_prebuilt->index_usable = false";
+            valid = false;
+          }else{
+            if (dict_index_is_spatial(index)) {
+              ib::warn() << "[buf_my_page_check_thread] dict_index_is_spatial";
+              valid = false;
+            }else{
+              m_prebuilt->sql_stat_start = true;
+              m_prebuilt->template_type = ROW_MYSQL_DUMMY_TEMPLATE;
+              m_prebuilt->n_template = 0;
+              m_prebuilt->need_to_access_clustered = false;
+
+              m_prebuilt->clear_search_tuples();
+
+              m_prebuilt->select_lock_type = LOCK_NONE;
+
+
+              btr_pcur_t* pcur = m_prebuilt->pcur;
+              pcur->m_pos_state = BTR_PCUR_IS_POSITIONED;
+              pcur->m_rel_pos = BTR_PCUR_ON; // 表示正好在该记录上
+
+              m_prebuilt->n_rows_fetched = 0;
+              m_prebuilt->fetch_cache_first = 0;
+              m_prebuilt->n_fetch_cached = 0;
+              m_prebuilt->m_end_range = false;
+              row_prebuild_sel_graph(m_prebuilt);
+              pcur->m_latch_mode = BTR_LATCH_MODE_WITHOUT_FLAGS(BTR_SEARCH_LEAF);
+              pcur->m_old_stored = false;
+              pcur->get_btr_cur()->index = index;
+              pcur->m_trx_if_known = nullptr;
+              page_cur_set_before_first(buf_block, pcur->get_page_cur());
+              page_cur_move_to_next(pcur->get_page_cur());
+              if(page_id.space() ==2 && page_id.page_no() == 4){
+                ib::info() << "buf_my_page_check_thread: page_id=" << page_id;
+              }
+              pcur->store_position(&mtr);
+
+              ulint bufsize = std::max(UNIV_PAGE_SIZE, m_prebuilt->mysql_row_len);
+              auto buf = static_cast<byte *>(
+                  ut::malloc_withkey(UT_NEW_THIS_FILE_PSI_KEY, bufsize));
+
+              dberr_t err = row_search_mvcc(buf, PAGE_CUR_L, m_prebuilt, 0, ROW_SEL_NEXT);
+              ++count;
+              while (err == DB_SUCCESS) {
+                  // 判断当前游标是否还在目标 block
+                  if (page_cur_is_after_last(pcur->get_page_cur())) {
+                      break; // 已经跨页，停止
+                  }
+                  // 继续获取下一个
+                  err = row_search_mvcc(buf, PAGE_CUR_L, m_prebuilt, 0, ROW_SEL_NEXT);
+                  ++count;
+              }
+            }
+
+          }
+
+
+
+          trx_commit_for_mysql(trx);
+          trx_free_for_background(trx);
+          row_prebuilt_free(m_prebuilt,true);
+      } else {
+          ib::warn() << "dict_index_find failed for index_id=" << idx_id;
+          valid = false;
+      }
+      dict_sys_mutex_exit();
+  }
+  // mutex_exit(block_mutex);
+  mtr.commit();
+  
+  return valid;
+
+}
 static void buf_my_page_check_validate_thread() {
   ib::info(ER_IB_MSG_1114) << "!!!!! [buf_my_page_check_thread] BEGIN !!!!!";
   my_page_check_thread_id = std::this_thread::get_id();
@@ -3653,67 +3781,67 @@ static void buf_my_page_check_validate_thread() {
       
 
     for (auto entry = my_page_check_map_v2_copy.begin();  entry != my_page_check_map_v2_copy.end();entry++) {
-      // 对每个page 起一个mtr 执行操作
-      mtr_t mtr;
-      mtr.start();
+      // // 对每个page 起一个mtr 执行操作
+      // mtr_t mtr;
+      // mtr.start();
+      // const page_id_t &page_id = entry->first;
+      // bool found;
+      // const page_size_t page_size(
+      //     fil_space_get_page_size(page_id.space(), &found));
+      // if (!found) {
+      //   ib::warn() << "[buf_my_page_check_thread] page_id=" << page_id
+      //               << " space not found";
+      // }
+      // // buf_pool_t *buf_pool = buf_pool_get(page_id);
+      // // 另起一个临时mtr用于获取页面，避免用原mtr调用buf_page_get_gen时会增加buf_fix_count等
+      // // 影响后续操作
+      // // mtr_t page_get_mtr;
+      // // page_get_mtr.start();
+      // // 有可能是直接从bp中获取 而不是从磁盘读取
+      // buf_block_t *buf_block = buf_page_get_gen(
+      //     page_id, page_size, RW_S_LATCH, nullptr,
+      //     Page_fetch::POSSIBLY_FREED, UT_LOCATION_HERE, &mtr);
+      // // page_get_mtr.commit();
+      // buf_page_t *bpage = &buf_block->page;
+      // auto block_mutex = buf_page_get_mutex(bpage);
+      // mutex_enter(block_mutex);
+      // if (buf_block->get_page_type() == FIL_PAGE_INDEX ) {
+      //     page_t *page = buf_block_get_frame(buf_block);
+      //     space_index_t space_idx_id = btr_page_get_index_id(page);
+      //     index_id_t idx_id(page_id.space(), space_idx_id);
+      //     dict_sys_mutex_enter();
+      //     const dict_index_t *index_const = dict_index_find(idx_id);
+      //     if (index_const != nullptr) {
+      //         dict_index_t *index = const_cast<dict_index_t *>(index_const);
+      //         ut_ad(page_validate(page, index));
+      //         // if (page_validate(page, index)) {
+      //         //     // 校验通过
+      //         //     ib::info() << "Page validation passed for " << page_id << ", index_id=" << idx_id;
+      //         // } else {
+      //         //     // 校验失败
+      //         //     ib::warn() << "Page validation failed for " << page_id<< ", index_id=" << idx_id;
+      //         // }
+      //     } else {
+      //         ib::warn() << "dict_index_find failed for index_id=" << idx_id;
+      //     }
+      //     dict_sys_mutex_exit();
+      // }
+      // {
+      //   std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+      //   my_page_check_map.erase(page_id);
+      // }
+      // mutex_exit(block_mutex);
+      // mtr.commit();
       const page_id_t &page_id = entry->first;
-
-      bool found;
-      const page_size_t page_size(
-          fil_space_get_page_size(page_id.space(), &found));
-      if (!found) {
-        ib::warn() << "[buf_my_page_check_thread] page_id=" << page_id
-                    << " space not found";
+      int count = 0;
+      if( page_check_validate_by_row_search(page_id,count) && count > 0){
+        ib::info() << "[buf_my_page_check_thread] " << page_id <<" check success"<< " count=" << count;
       }
-      // buf_pool_t *buf_pool = buf_pool_get(page_id);
-
-      // 另起一个临时mtr用于获取页面，避免用原mtr调用buf_page_get_gen时会增加buf_fix_count等
-      // 影响后续操作
-      // mtr_t page_get_mtr;
-      // page_get_mtr.start();
-      // 有可能是直接从bp中获取 而不是从磁盘读取
-      buf_block_t *buf_block = buf_page_get_gen(
-          page_id, page_size, RW_S_LATCH, nullptr,
-          Page_fetch::POSSIBLY_FREED, UT_LOCATION_HERE, &mtr);
-
-      // page_get_mtr.commit();
-
-      
-
-      buf_page_t *bpage = &buf_block->page;
-      auto block_mutex = buf_page_get_mutex(bpage);
-      mutex_enter(block_mutex);
-      if (buf_block->get_page_type() == FIL_PAGE_INDEX ) {
-          page_t *page = buf_block_get_frame(buf_block);
-          space_index_t space_idx_id = btr_page_get_index_id(page);
-          index_id_t idx_id(page_id.space(), space_idx_id);
-          dict_sys_mutex_enter();
-          const dict_index_t *index_const = dict_index_find(idx_id);
-          if (index_const != nullptr) {
-              dict_index_t *index = const_cast<dict_index_t *>(index_const);
-              ut_ad(page_validate(page, index));
-              // if (page_validate(page, index)) {
-              //     // 校验通过
-              //     ib::info() << "Page validation passed for " << page_id << ", index_id=" << idx_id;
-              // } else {
-              //     // 校验失败
-              //     ib::warn() << "Page validation failed for " << page_id<< ", index_id=" << idx_id;
-              // }
-          } else {
-              ib::warn() << "dict_index_find failed for index_id=" << idx_id;
-          }
-          dict_sys_mutex_exit();
-      }
-
       {
         std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
         my_page_check_map.erase(page_id);
       }
-      mutex_exit(block_mutex);
-      mtr.commit();
-
     }
-
     // 每次操作完毕后间隔时间 （可能影响initialize时间）
     std::this_thread::sleep_for(std::chrono::duration<double>(31.2));
   }
