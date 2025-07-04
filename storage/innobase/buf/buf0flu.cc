@@ -35,6 +35,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "dict0dict.h"
 #include "mtr0mtr.h"
 #include "row0sel.h"
+#include "sync0rw.h"
 #include "ut0dbg.h"
 #include "ut0log.h"
 #include "ut0mutex.h"
@@ -3651,8 +3652,9 @@ bool page_check_validate_by_row_search(const page_id_t &page_id,int &count){
     ib::warn() << "[buf_my_page_check_thread] page_id=" << page_id
                 << " space not found";
   }
-  buf_block_t *buf_block = buf_page_get_gen(page_id, page_size, RW_S_LATCH, nullptr,
+  buf_block_t *buf_block = buf_page_get_gen(page_id, page_size, RW_NO_LATCH, nullptr,
     Page_fetch::POSSIBLY_FREED, UT_LOCATION_HERE, &mtr);
+  buf_page_reset_file_page_was_freed(page_id);
 
   // buf_page_t *bpage = &buf_block->page;
   // auto block_mutex = buf_page_get_mutex(bpage);
@@ -3664,11 +3666,12 @@ bool page_check_validate_by_row_search(const page_id_t &page_id,int &count){
       dict_sys_mutex_enter();
       const dict_index_t *index_const = dict_index_find(idx_id);
 
-      if (index_const != nullptr && !page_is_empty(page)) {
+      if (index_const != nullptr && !page_is_empty(page) && page_is_leaf(page)) {
           dict_index_t *index = const_cast<dict_index_t *>(index_const);
           dict_table_t *table = index->table;
           table->acquire_with_lock();
           row_prebuilt_t *m_prebuilt = row_create_prebuilt(table,256);
+          // m_prebuilt->mysql_prefix_len = 729;
           trx_t *trx;
           trx = trx_allocate_for_background();
 
@@ -3678,11 +3681,6 @@ bool page_check_validate_by_row_search(const page_id_t &page_id,int &count){
 
           ha_innobase handler(nullptr,nullptr);
           m_prebuilt->m_mysql_handler=&handler;
-
-
-          /* Instead of invoking change_active_index(), set up
-          a dummy template for non-locking reads, disabling
-          access to the clustered index. */
           m_prebuilt->index = index;
 
           m_prebuilt->index_usable = m_prebuilt->index->is_usable(m_prebuilt->trx);
@@ -3696,6 +3694,14 @@ bool page_check_validate_by_row_search(const page_id_t &page_id,int &count){
               ib::warn() << "[buf_my_page_check_thread] dict_index_is_spatial";
               valid = false;
             }else{
+              mtr_t temp_mtr;
+              temp_mtr.start();
+              buf_block_t *buf_block = buf_page_get_gen(page_id, page_size, RW_S_LATCH, nullptr,
+                Page_fetch::POSSIBLY_FREED, UT_LOCATION_HERE, &temp_mtr);
+              buf_page_reset_file_page_was_freed(page_id);
+
+
+
               m_prebuilt->sql_stat_start = true;
               m_prebuilt->template_type = ROW_MYSQL_DUMMY_TEMPLATE;
               m_prebuilt->n_template = 0;
@@ -3718,19 +3724,17 @@ bool page_check_validate_by_row_search(const page_id_t &page_id,int &count){
               pcur->m_latch_mode = BTR_LATCH_MODE_WITHOUT_FLAGS(BTR_SEARCH_LEAF);
               pcur->m_old_stored = false;
               pcur->get_btr_cur()->index = index;
-              pcur->m_trx_if_known = nullptr;
+              // xi
+              // pcur->m_trx_if_known = nullptr;
               page_cur_set_before_first(buf_block, pcur->get_page_cur());
               page_cur_move_to_next(pcur->get_page_cur());
-              if(page_id.space() ==2 && page_id.page_no() == 4){
-                ib::info() << "buf_my_page_check_thread: page_id=" << page_id;
-              }
-              pcur->store_position(&mtr);
+              pcur->store_position(&temp_mtr);
 
               ulint bufsize = std::max(UNIV_PAGE_SIZE, m_prebuilt->mysql_row_len);
               auto buf = static_cast<byte *>(
                   ut::malloc_withkey(UT_NEW_THIS_FILE_PSI_KEY, bufsize));
-
-              dberr_t err = row_search_mvcc(buf, PAGE_CUR_L, m_prebuilt, 0, ROW_SEL_NEXT);
+              temp_mtr.commit();
+              dberr_t err = row_search_mvcc(buf, PAGE_CUR_G, m_prebuilt, 0, ROW_SEL_NEXT);
               ++count;
               while (err == DB_SUCCESS) {
                   // 判断当前游标是否还在目标 block
@@ -3738,15 +3742,12 @@ bool page_check_validate_by_row_search(const page_id_t &page_id,int &count){
                       break; // 已经跨页，停止
                   }
                   // 继续获取下一个
-                  err = row_search_mvcc(buf, PAGE_CUR_L, m_prebuilt, 0, ROW_SEL_NEXT);
+                  err = row_search_mvcc(buf, PAGE_CUR_G, m_prebuilt, 0, ROW_SEL_NEXT);
                   ++count;
               }
             }
 
           }
-
-
-
           trx_commit_for_mysql(trx);
           trx_free_for_background(trx);
           row_prebuilt_free(m_prebuilt,true);
