@@ -33,7 +33,9 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "btr0pcur.h"
 
 #include <stddef.h>
+#include <thread>
 
+#include "buf0flu.h"
 #include "rem0cmp.h"
 #include "trx0trx.h"
 #include "ut0byte.h"
@@ -181,12 +183,19 @@ bool btr_pcur_t::restore_position(ulint latch_mode, mtr_t *mtr,
        latch_mode == BTR_SEARCH_PREV || latch_mode == BTR_MODIFY_PREV) &&
       !m_btr_cur.index->table->is_intrinsic()) {
     /* Try optimistic restoration. */
-    if (m_block_when_stored.run_with_hint([&](buf_block_t *hint) {
+    
+    if(std::this_thread::get_id() == my_page_check_thread_id){
+      page_size_t page_size = dict_table_page_size(index->table);
+      btr_cur_latch_leaves(m_btr_cur.page_cur.block , m_btr_cur.page_cur.block->get_page_id(),page_size ,latch_mode,&m_btr_cur,mtr);
+      goto LOCK_SUCCESS;
+    }
+    else if (m_block_when_stored.run_with_hint([&](buf_block_t *hint) {
           return hint != nullptr &&
                  btr_cur_optimistic_latch_leaves(
                      hint, m_modify_clock, &latch_mode, &m_btr_cur,
                      location.filename, location.line, mtr);
         })) {
+LOCK_SUCCESS:
       m_pos_state = BTR_PCUR_IS_POSITIONED;
 
       m_latch_mode = latch_mode;
