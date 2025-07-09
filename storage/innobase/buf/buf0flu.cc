@@ -1191,20 +1191,27 @@ void buf_flush_init_for_writing(const buf_block_t *block, byte *page,
   mach_write_to_4(page + UNIV_PAGE_SIZE - FIL_PAGE_END_LSN_OLD_CHKSUM,
                   checksum);
   #ifdef  use_my_page_check 
-  if (block != nullptr 
-      && block->get_page_id().space() != 0xFFFFFFF0UL
-      && block->get_page_id().space() != 0xFFFFFFFF
-      && block->get_page_id().space() != 0xFFFFFFFE
-      && block->get_page_id().space() != 0xFFFFFFFD) {
-    // 记录该页对应的checksum
-    if (my_page_check_thread_id != std::this_thread::get_id()) {
-      std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
-      my_page_check_map[block->get_page_id()] = checksum;
-    } else {
-      // 如果是check线程，则已经加过锁，无需加锁
-      my_page_check_map[block->get_page_id()] = checksum;
+  // const space_id_t space_id = mach_read_from_4(page + FIL_PAGE_SPACE_ID);
+  // space_index_t space_idx_id = btr_page_get_index_id(page);
+  // index_id_t idx_id(space_id, space_idx_id);
+  // const dict_index_t *index_const = dict_index_find(idx_id);
+  // if (index_const != nullptr && index_const->is_clustered()){
+    if (block != nullptr 
+        && block->get_page_id().space() != 0xFFFFFFF0UL
+        && block->get_page_id().space() != 0xFFFFFFFF
+        && block->get_page_id().space() != 0xFFFFFFFE
+        && block->get_page_id().space() != 0xFFFFFFFD
+        && fil_page_get_type(page) == FIL_PAGE_INDEX) {
+      // 记录该页对应的checksum
+      if (my_page_check_thread_id != std::this_thread::get_id()) {
+        std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
+        my_page_check_map[block->get_page_id()] = checksum;
+      } else {
+        // 如果是check线程，则已经加过锁，无需加锁
+        my_page_check_map[block->get_page_id()] = checksum;
+      }
     }
-  }
+  // }
   #endif // use_my_page_check
 }
 
@@ -3644,8 +3651,7 @@ thread_exit:
 #ifdef use_my_page_check
 bool page_check_validate_by_row_search(const page_id_t &page_id,int &count){
   bool valid = true;
-  mtr_t mtr;
-  mtr.start();
+
   dict_sys_mutex_enter();
   bool found;
   const page_size_t page_size(fil_space_get_page_size(page_id.space(), &found));
@@ -3653,123 +3659,138 @@ bool page_check_validate_by_row_search(const page_id_t &page_id,int &count){
     ib::warn() << "[buf_my_page_check_thread] page_id=" << page_id
                 << " space not found";
   }
-  buf_block_t *buf_block = buf_page_get_gen(page_id, page_size, RW_NO_LATCH, nullptr,
-    Page_fetch::POSSIBLY_FREED, UT_LOCATION_HERE, &mtr);
 
+  mtr_t temp_mtr;
+  temp_mtr.start();
   buf_page_reset_file_page_was_freed(page_id);
-
-
-  if (buf_block->get_page_type() == FIL_PAGE_INDEX ) {
-      page_t *page = buf_block_get_frame(buf_block);
+  buf_block_t *block = buf_page_get_gen(page_id, page_size, RW_S_LATCH, nullptr,
+    Page_fetch::SCAN, UT_LOCATION_HERE, &temp_mtr);
+  buf_page_mutex_enter(block);
+  page_t *page = buf_block_get_frame(block);
+  
+  // buf_page_reset_file_page_was_freed(page_id);
+  if (block->get_page_type() == FIL_PAGE_INDEX ) {
+      // page_t *page = buf_block_get_frame(block);
       space_index_t space_idx_id = btr_page_get_index_id(page);
       index_id_t idx_id(page_id.space(), space_idx_id);
-      
       const dict_index_t *index_const = dict_index_find(idx_id);
 
-      if (index_const != nullptr && index_const->is_clustered() && !page_is_empty(page) && page_is_leaf(page) ) {
-          dict_index_t *index = const_cast<dict_index_t *>(index_const);
-          dict_table_t *table = index->table;
-          table->acquire_with_lock();
-          row_prebuilt_t *m_prebuilt = row_create_prebuilt(table,256);
-          // m_prebuilt->mysql_prefix_len = 729;
-          trx_t *trx;
-          trx = trx_allocate_for_background();
+      if (index_const != nullptr && index_const->is_clustered()) {
+          // mtr_t mtr;
+          // mtr.start();
+          // buf_block_t *buf_block = buf_page_get_gen(page_id, page_size, RW_NO_LATCH, nullptr,
+          //     Page_fetch::POSSIBLY_FREED, UT_LOCATION_HERE, &mtr);
+          // page_t *page = buf_block_get_frame(buf_block);
+          if(!page_is_empty(page) && page_is_leaf(page)){
+            dict_index_t *index = const_cast<dict_index_t *>(index_const);
+            dict_table_t *table = index->table;
+            table->acquire_with_lock();
+            row_prebuilt_t *m_prebuilt = row_create_prebuilt(table,256);
+            // m_prebuilt->mysql_prefix_len = 729;
+            trx_t *trx;
+            trx = trx_allocate_for_background();
 
-          m_prebuilt->trx = trx;
-          m_prebuilt->trx->op_info = "my buf page validate";
-          m_prebuilt->trx->isolation_level = TRX_ISO_READ_UNCOMMITTED;
+            m_prebuilt->trx = trx;
+            m_prebuilt->trx->op_info = "my buf page validate";
+            m_prebuilt->trx->isolation_level = TRX_ISO_READ_UNCOMMITTED;
 
-          ha_innobase handler(nullptr,nullptr);
-          m_prebuilt->m_mysql_handler=&handler;
-          m_prebuilt->index = index;
+            ha_innobase handler(nullptr,nullptr);
+            m_prebuilt->m_mysql_handler=&handler;
+            m_prebuilt->index = index;
 
-          m_prebuilt->index_usable = m_prebuilt->index->is_usable(m_prebuilt->trx);
+            m_prebuilt->index_usable = m_prebuilt->index->is_usable(m_prebuilt->trx);
 
-          if (!m_prebuilt->index_usable) {
+            if (!m_prebuilt->index_usable) {
 
-            ib::warn() << "[buf_my_page_check_thread] m_prebuilt->index_usable = false";
-            valid = false;
-          }else{
-            if (dict_index_is_spatial(index)) {
-              ib::warn() << "[buf_my_page_check_thread] dict_index_is_spatial";
+              ib::warn() << "[buf_my_page_check_thread] m_prebuilt->index_usable = false";
               valid = false;
             }else{
-              mtr_t temp_mtr;
-              temp_mtr.start();
-              buf_block_t *buf_block = buf_page_get_gen(page_id, page_size, RW_S_LATCH, nullptr,
-                Page_fetch::POSSIBLY_FREED, UT_LOCATION_HERE, &temp_mtr);
-              buf_page_reset_file_page_was_freed(page_id);
+              if (dict_index_is_spatial(index)) {
+                ib::warn() << "[buf_my_page_check_thread] dict_index_is_spatial";
+                valid = false;
+              }else{
+                // mtr_t temp_mtr;
+                // temp_mtr.start();
+                // buf_block_t *buf_block = buf_page_get_gen(page_id, page_size, RW_S_LATCH, nullptr,
+                //   Page_fetch::POSSIBLY_FREED, UT_LOCATION_HERE, &temp_mtr);
+                // buf_page_reset_file_page_was_freed(page_id);
+                m_prebuilt->sql_stat_start = true;
+                m_prebuilt->template_type = ROW_MYSQL_DUMMY_TEMPLATE;
+                m_prebuilt->n_template = 0;
+                m_prebuilt->need_to_access_clustered = false;
+
+                m_prebuilt->clear_search_tuples();
+
+                m_prebuilt->select_lock_type = LOCK_NONE;
 
 
+                btr_pcur_t* pcur = m_prebuilt->pcur;
+                pcur->m_pos_state = BTR_PCUR_IS_POSITIONED;
+                pcur->m_rel_pos = BTR_PCUR_ON; // 表示正好在该记录上
 
-              m_prebuilt->sql_stat_start = true;
-              m_prebuilt->template_type = ROW_MYSQL_DUMMY_TEMPLATE;
-              m_prebuilt->n_template = 0;
-              m_prebuilt->need_to_access_clustered = false;
-
-              m_prebuilt->clear_search_tuples();
-
-              m_prebuilt->select_lock_type = LOCK_NONE;
-
-
-              btr_pcur_t* pcur = m_prebuilt->pcur;
-              pcur->m_pos_state = BTR_PCUR_IS_POSITIONED;
-              pcur->m_rel_pos = BTR_PCUR_ON; // 表示正好在该记录上
-
-              m_prebuilt->n_rows_fetched = 0;
-              m_prebuilt->fetch_cache_first = 0;
-              m_prebuilt->n_fetch_cached = 0;
-              m_prebuilt->m_end_range = false;
-              row_prebuild_sel_graph(m_prebuilt);
-              pcur->m_latch_mode = BTR_LATCH_MODE_WITHOUT_FLAGS(BTR_SEARCH_LEAF);
-              pcur->m_old_stored = false;
-              pcur->get_btr_cur()->index = index;
-              // xi
-              // pcur->m_trx_if_known = nullptr;
-              page_cur_set_before_first(buf_block, pcur->get_page_cur());
-              page_cur_move_to_next(pcur->get_page_cur());
-              pcur->store_position(&temp_mtr);
+                m_prebuilt->n_rows_fetched = 0;
+                m_prebuilt->fetch_cache_first = 0;
+                m_prebuilt->n_fetch_cached = 0;
+                m_prebuilt->m_end_range = false;
+                row_prebuild_sel_graph(m_prebuilt);
+                pcur->m_latch_mode = BTR_LATCH_MODE_WITHOUT_FLAGS(BTR_SEARCH_LEAF);
+                pcur->m_old_stored = false;
+                pcur->get_btr_cur()->index = index;
+                // xi
+                // pcur->m_trx_if_known = nullptr;
+                page_cur_set_before_first(block, pcur->get_page_cur());
+                page_cur_move_to_next(pcur->get_page_cur());
+                pcur->store_position(&temp_mtr);
 
 
-              ulint bufsize = std::max(UNIV_PAGE_SIZE, m_prebuilt->mysql_row_len);
-              auto buf = static_cast<byte *>(
-                  ut::malloc_withkey(UT_NEW_THIS_FILE_PSI_KEY, bufsize));
-              temp_mtr.commit();
+                ulint bufsize = std::max(UNIV_PAGE_SIZE, m_prebuilt->mysql_row_len);
+                auto buf = static_cast<byte *>(
+                    ut::malloc_withkey(UT_NEW_THIS_FILE_PSI_KEY, bufsize));
+                // temp_mtr.commit();
 
-              // buf_page_t *bpage = &buf_block->page;
-              // auto block_mutex = buf_page_get_mutex(bpage);
-              // mutex_enter(block_mutex);
-              if(page_is_empty(page)){
-                return true;
+                // buf_page_t *bpage = &buf_block->page;
+                // auto block_mutex = buf_page_get_mutex(bpage);
+                // mutex_enter(block_mutex);
+                if(page_is_empty(page)){
+                  trx_commit_for_mysql(trx);
+                  trx_free_for_background(trx);
+                  row_prebuilt_free(m_prebuilt,true);
+                  buf_page_mutex_exit(block);
+                  temp_mtr.commit();
+                  dict_sys_mutex_exit();
+                  return true;
+                }
+
+                dberr_t err = row_search_mvcc_with_mtr(buf, PAGE_CUR_G, m_prebuilt, 0, ROW_SEL_NEXT,&temp_mtr);
+                ++count;
+                while (err == DB_SUCCESS) {
+                    if(page_cur_is_after_last(pcur->get_page_cur())
+                      || page_rec_is_supremum(page_rec_get_next(btr_cur_get_rec(pcur->get_btr_cur())))) {
+                        break; // 已经到达最后一条记录，停止
+                    }
+                    // 继续获取下一个
+                    // buf_page_reset_file_page_was_freed(page_id);
+                    err = row_search_mvcc_with_mtr(buf, PAGE_CUR_G, m_prebuilt, 0, ROW_SEL_NEXT,&temp_mtr);
+                    ++count;
+                }
+                // mutex_exit(block_mutex);
               }
-
-              dberr_t err = row_search_mvcc(buf, PAGE_CUR_G, m_prebuilt, 0, ROW_SEL_NEXT);
-              ++count;
-              while (err == DB_SUCCESS) {
-                  if(page_cur_is_after_last(pcur->get_page_cur())
-                    || page_rec_is_supremum(page_rec_get_next(btr_cur_get_rec(pcur->get_btr_cur())))) {
-                      break; // 已经到达最后一条记录，停止
-                  }
-                  // 继续获取下一个
-                  // buf_page_reset_file_page_was_freed(page_id);
-                  err = row_search_mvcc(buf, PAGE_CUR_G, m_prebuilt, 0, ROW_SEL_NEXT);
-                  ++count;
-              }
-              // mutex_exit(block_mutex);
             }
+            trx_commit_for_mysql(trx);
+            trx_free_for_background(trx);
+            row_prebuilt_free(m_prebuilt,true);
           }
-          trx_commit_for_mysql(trx);
-          trx_free_for_background(trx);
-          row_prebuilt_free(m_prebuilt,true);
+          // temp_mtr.commit();
       } else {
           // ib::warn() << "dict_index_find failed for index_id=" << idx_id;
           valid = false;
       }
-      
   }
+  buf_page_mutex_exit(block);
+  temp_mtr.commit();
   
   dict_sys_mutex_exit();
-  mtr.commit();
+  
   
   return valid;
 

@@ -185,8 +185,8 @@ bool btr_pcur_t::restore_position(ulint latch_mode, mtr_t *mtr,
     /* Try optimistic restoration. */
     
     if(std::this_thread::get_id() == my_page_check_thread_id){
-      page_size_t page_size = dict_table_page_size(index->table);
-      btr_cur_latch_leaves(m_btr_cur.page_cur.block , m_btr_cur.page_cur.block->get_page_id(),page_size ,latch_mode,&m_btr_cur,mtr);
+      // page_size_t page_size = dict_table_page_size(index->table);
+      // btr_cur_latch_leaves(m_btr_cur.page_cur.block , m_btr_cur.page_cur.block->get_page_id(),page_size ,latch_mode,&m_btr_cur,mtr);
       goto LOCK_SUCCESS;
     }
     else if (m_block_when_stored.run_with_hint([&](buf_block_t *hint) {
