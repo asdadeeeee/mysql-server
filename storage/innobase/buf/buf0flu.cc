@@ -3764,14 +3764,14 @@ bool page_check_validate_by_row_search(const page_id_t &page_id,int &count){
                 dberr_t err = row_search_mvcc_with_mtr(buf, PAGE_CUR_G, m_prebuilt, 0, ROW_SEL_NEXT,&temp_mtr);
                 ++count;
                 while (err == DB_SUCCESS) {
-                    if(page_cur_is_after_last(pcur->get_page_cur())
-                      || page_rec_is_supremum(page_rec_get_next(btr_cur_get_rec(pcur->get_btr_cur())))) {
-                        break; // 已经到达最后一条记录，停止
-                    }
-                    // 继续获取下一个
-                    // buf_page_reset_file_page_was_freed(page_id);
-                    err = row_search_mvcc_with_mtr(buf, PAGE_CUR_G, m_prebuilt, 0, ROW_SEL_NEXT,&temp_mtr);
-                    ++count;
+                  ++count;
+                  if(page_cur_is_after_last(pcur->get_page_cur())
+                    || page_rec_is_supremum(page_rec_get_next(btr_cur_get_rec(pcur->get_btr_cur())))) {
+                      break; // 已经到达最后一条记录，停止
+                  }
+                  // 继续获取下一个
+                  // buf_page_reset_file_page_was_freed(page_id);
+                  err = row_search_mvcc_with_mtr(buf, PAGE_CUR_G, m_prebuilt, 0, ROW_SEL_NEXT,&temp_mtr);
                 }
                 // mutex_exit(block_mutex);
               }
@@ -3802,81 +3802,51 @@ static void buf_my_page_check_validate_thread() {
   uint64_t round = 0;
   std::map<page_id_t,  uint32_t>  my_page_check_map_v2_copy;
   while (srv_shutdown_state.load() < SRV_SHUTDOWN_FLUSH_PHASE) {
+    auto round_start = std::chrono::steady_clock::now();
     ib::info() << "[buf_my_page_check_thread] round=" << round++;
     my_page_check_map_v2_copy.clear();
     {
       std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
       my_page_check_map_v2_copy = my_page_check_map;
-      ib::info() << "[buf_my_page_check_thread] my_page_check_map size = "
-               << (my_page_check_map.size() * sizeof(std::pair<const page_id_t, uint32_t>) / 1024.0)
-               << " KB";
-    }
       
+    }
+
+    auto for_start = std::chrono::steady_clock::now();
 
     for (auto entry = my_page_check_map_v2_copy.begin();  entry != my_page_check_map_v2_copy.end();entry++) {
-      // // 对每个page 起一个mtr 执行操作
-      // mtr_t mtr;
-      // mtr.start();
-      // const page_id_t &page_id = entry->first;
-      // bool found;
-      // const page_size_t page_size(
-      //     fil_space_get_page_size(page_id.space(), &found));
-      // if (!found) {
-      //   ib::warn() << "[buf_my_page_check_thread] page_id=" << page_id
-      //               << " space not found";
-      // }
-      // // buf_pool_t *buf_pool = buf_pool_get(page_id);
-      // // 另起一个临时mtr用于获取页面，避免用原mtr调用buf_page_get_gen时会增加buf_fix_count等
-      // // 影响后续操作
-      // // mtr_t page_get_mtr;
-      // // page_get_mtr.start();
-      // // 有可能是直接从bp中获取 而不是从磁盘读取
-      // buf_block_t *buf_block = buf_page_get_gen(
-      //     page_id, page_size, RW_S_LATCH, nullptr,
-      //     Page_fetch::POSSIBLY_FREED, UT_LOCATION_HERE, &mtr);
-      // // page_get_mtr.commit();
-      // buf_page_t *bpage = &buf_block->page;
-      // auto block_mutex = buf_page_get_mutex(bpage);
-      // mutex_enter(block_mutex);
-      // if (buf_block->get_page_type() == FIL_PAGE_INDEX ) {
-      //     page_t *page = buf_block_get_frame(buf_block);
-      //     space_index_t space_idx_id = btr_page_get_index_id(page);
-      //     index_id_t idx_id(page_id.space(), space_idx_id);
-      //     dict_sys_mutex_enter();
-      //     const dict_index_t *index_const = dict_index_find(idx_id);
-      //     if (index_const != nullptr) {
-      //         dict_index_t *index = const_cast<dict_index_t *>(index_const);
-      //         ut_ad(page_validate(page, index));
-      //         // if (page_validate(page, index)) {
-      //         //     // 校验通过
-      //         //     ib::info() << "Page validation passed for " << page_id << ", index_id=" << idx_id;
-      //         // } else {
-      //         //     // 校验失败
-      //         //     ib::warn() << "Page validation failed for " << page_id<< ", index_id=" << idx_id;
-      //         // }
-      //     } else {
-      //         ib::warn() << "dict_index_find failed for index_id=" << idx_id;
-      //     }
-      //     dict_sys_mutex_exit();
-      // }
-      // {
-      //   std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
-      //   my_page_check_map.erase(page_id);
-      // }
-      // mutex_exit(block_mutex);
-      // mtr.commit();
       const page_id_t &page_id = entry->first;
       int count = 0;
-      if( page_check_validate_by_row_search(page_id,count) && count > 0){
-        ib::info() << "[buf_my_page_check_thread] " << page_id <<" check success"<< " count=" << count;
+      auto check_start = std::chrono::steady_clock::now();
+      bool success = page_check_validate_by_row_search(page_id, count);
+      auto check_end = std::chrono::steady_clock::now();
+      auto check_us = std::chrono::duration_cast<std::chrono::microseconds>(check_end - check_start).count();
+      if( success && count > 0){
+        ib::info() << "[buf_my_page_check_thread] " << page_id << " check success"
+            << " count= " << count << " check_time=" << check_us << "us";
       }
       {
         std::lock_guard<std::mutex> lock(my_page_check_map_mutex);
         my_page_check_map.erase(page_id);
       }
     }
-    // 每次操作完毕后间隔时间 （可能影响initialize时间）
-    std::this_thread::sleep_for(std::chrono::duration<double>(31.2));
+    
+
+    auto for_end = std::chrono::steady_clock::now();
+    auto for_sec = std::chrono::duration_cast<std::chrono::duration<double>>(for_end - for_start).count();
+    ib::info() << "[buf_my_page_check_thread] for loop total time = " << for_sec << "s";
+
+    auto length = my_page_check_map_v2_copy.size();
+    ib::info() << "[buf_my_page_check_thread] loop length = " << length << " process size = "
+          << (length * sizeof(std::pair<const page_id_t, uint32_t>) / 1024.0)
+          << " KB";
+    // 计算本轮操作耗时，sleep 剩余时间
+    constexpr double interval_sec = 40;
+    auto round_end = std::chrono::steady_clock::now();
+    auto elapsed = std::chrono::duration_cast<std::chrono::duration<double>>(round_end - round_start).count();
+    if (elapsed < interval_sec) {
+      std::this_thread::sleep_for(std::chrono::duration<double>(interval_sec - elapsed));
+    }
+    // std::this_thread::sleep_for(std::chrono::duration<double>(31.2));
   }
 }
 static void buf_my_page_check_thread() {

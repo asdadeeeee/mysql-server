@@ -207,9 +207,11 @@ It also has optimization such as pre-caching the rows, using AHI, etc.
                                       row_prebuilt_t *prebuilt,
                                       ulint match_mode, const ulint direction);
 
+#ifdef use_my_page_check
 [[nodiscard]] dberr_t row_search_mvcc_with_mtr(byte *buf, page_cur_mode_t mode,
                         row_prebuilt_t *prebuilt, ulint match_mode,
                         const ulint direction,mtr_t *my_mtr);
+#endif /* use_my_page_check */
 
 /** Count rows in a R-Tree leaf level.
  @return DB_SUCCESS if successful */

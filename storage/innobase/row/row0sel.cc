@@ -6004,7 +6004,7 @@ func_exit:
   return err;
 }
 
-
+#ifdef use_my_page_check
 dberr_t row_search_mvcc_with_mtr(byte *buf, page_cur_mode_t mode,
                         row_prebuilt_t *prebuilt, ulint match_mode,
                         const ulint direction,mtr_t *my_mtr) {
@@ -7676,7 +7676,7 @@ func_exit:
 
   return err;
 }
-
+#endif /*use_my_page_check*/
 /** Count rows in a R-Tree leaf level.
  @return DB_SUCCESS if successful */
 dberr_t row_count_rtree_recs(
