@@ -48,6 +48,16 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "buf/buf.h"
 
 #include <ostream>
+#include <unordered_set>
+
+#define  use_my_page_without_flush
+
+#ifdef use_my_page_without_flush
+extern std::thread::id my_page_in_file_thread_id;
+
+extern std::unordered_set<page_id_t> my_page_in_file_set;
+extern std::mutex my_page_in_file_set_mutex;
+#endif /* use_my_page_without_flush */
 
 // Forward declaration
 struct fil_addr_t;

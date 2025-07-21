@@ -60,6 +60,8 @@ class Alter_stage;
 @param[in]      bpage   pointer to the block in question */
 void buf_flush_remove(buf_page_t *bpage);
 
+void buf_flush_remove_with_flush_list_mutex(buf_page_t *bpage);
+
 /** Relocates a buffer control block on the flush_list.
  Note that it is assumed that the contents of bpage has already been
  copied to dpage. */

@@ -47,6 +47,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "mem0mem.h"
 #include "my_dbug.h"
 #include "page0size.h"
+#include <mutex>
 #ifndef UNIV_HOTBACKUP
 #include "btr0sea.h"
 #include "buf0buddy.h"
@@ -345,6 +346,14 @@ be effective only if PFS_GROUP_BUFFER_SYNC is defined. */
 
 #endif /* !PFS_SKIP_BUFFER_MUTEX_RWLOCK */
 #endif /* UNIV_PFS_MUTEX || UNIV_PFS_RWLOCK */
+
+
+#ifdef use_my_page_without_flush
+std::thread::id my_page_in_file_thread_id{};
+
+std::unordered_set<page_id_t> my_page_in_file_set;
+std::mutex my_page_in_file_set_mutex;
+#endif /* use_my_page_without_flush */
 
 /** Macro to determine whether the read of write counter is used depending
 on the io_type */
@@ -5721,6 +5730,7 @@ bool buf_page_io_complete(buf_page_t *bpage, bool evict) {
       break;
 
     case BUF_IO_WRITE:
+    {
       /* Write means a flush operation: call the completion
       routine in the flush system */
 
@@ -5742,7 +5752,24 @@ bool buf_page_io_complete(buf_page_t *bpage, bool evict) {
         mutex_exit(&buf_pool->LRU_list_mutex);
       }
 
+      #ifdef use_my_page_without_flush
+      fil_space_t* space = bpage->get_space();
+      if(space){
+        if(strncmp(space->name, "sbtest", 6) == 0){
+          const byte* frame =  ((buf_block_t*)bpage)->frame;
+          ulint page_type = fil_page_get_type(frame);
+          if ((page_type == FIL_PAGE_INDEX ) && page_is_leaf(frame)) {
+              std::lock_guard<std::mutex> m(my_page_in_file_set_mutex);
+              if(my_page_in_file_set.count(bpage->id) == 0){
+                my_page_in_file_set.insert(bpage->id);
+              }
+          }
+        }
+      }
+      #endif /* use_my_page_without_flush */
+
       break;
+    }
 
     default:
       ut_error;

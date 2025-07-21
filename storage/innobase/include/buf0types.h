@@ -39,6 +39,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "ut0mutex.h"
 #include "ut0rnd.h"
 #include "ut0ut.h"
+#include <functional>
 
 /** Magic value to use instead of checksums when they are disabled */
 constexpr uint32_t BUF_NO_CHECKSUM_MAGIC = 0xDEADBEEFUL;
@@ -259,5 +260,15 @@ class page_id_t {
 @param[in]      page_id the page_id_t object to be printed
 @return the output stream */
 std::ostream &operator<<(std::ostream &out, const page_id_t &page_id);
+
+/** 新增hash特化 */
+namespace std {
+template <>
+struct hash<page_id_t> {
+  size_t operator()(const page_id_t& page_id) const noexcept {
+    return static_cast<size_t>(page_id.hash());
+  }
+};
+}
 
 #endif /* buf0types.h */

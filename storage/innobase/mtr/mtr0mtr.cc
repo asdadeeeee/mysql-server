@@ -35,8 +35,10 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "buf0buf.h"
 #include "buf0flu.h"
 #include "clone0api.h"
+#include "dict0dict.h"
 #include "fsp0sysspace.h"
 #include "log0meb.h"
+#include "ut0log.h"
 #ifndef UNIV_HOTBACKUP
 #include "clone0clone.h"
 #include "log0buf.h"
@@ -50,6 +52,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #ifndef UNIV_HOTBACKUP
 #include "page0types.h"
 #include "trx0purge.h"
+#include "btr0btr.h"
 #endif /* !UNIV_HOTBACKUP */
 
 static_assert(static_cast<int>(MTR_MEMO_PAGE_S_FIX) ==
@@ -333,7 +336,36 @@ struct Add_dirty_blocks_to_flush_list {
     buf_block_t *block;
 
     block = reinterpret_cast<buf_block_t *>(slot->object);
+    
+    #ifdef use_my_page_without_flush
+    // 跳过已经在my_page_in_file_set中的页
+    // fil_space_t* space = ((buf_page_t*)block)->get_space();
+    // if(space){
+    //   if(strncmp(space->name, "sbtest", 6) == 0){
+    //         // 判断是否为B+树叶子节点
+    //     const byte* frame =  block->frame;
+    //     ulint page_type = fil_page_get_type(frame);
+        
+    //     index_id_t page_index_id(block->page.id.space(), btr_page_get_index_id(block->frame));
 
+    //     dict_sys_mutex_enter();
+    //     const dict_index_t* index = dict_index_find(page_index_id);
+    //     dict_sys_mutex_exit();
+
+    //     if ((page_type == FIL_PAGE_INDEX ) && index && index->is_clustered() && 
+    //          page_is_leaf(frame)) {
+    //         std::lock_guard<std::mutex> m(my_page_in_file_set_mutex);
+    //         if(my_page_in_file_set.count(block->get_page_id()) != 0){
+    //           // ib::info(ER_IB_MSG_15) << "Skip page " << block->get_page_id();
+    //           // buf_page_mutex_enter(block);
+    //           // ((buf_page_t*)block)->set_clean();
+    //           // buf_page_mutex_exit(block);
+    //           return;
+    //         }
+    //     }
+    //   }
+    // }
+    #endif
     buf_flush_note_modification(block, m_start_lsn, m_end_lsn,
                                 m_flush_observer);
 #endif /* !UNIV_HOTBACKUP */

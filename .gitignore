@@ -1,6 +1,6 @@
 # emacs backup files
 *~
-
+.cache/
 # Misc tags/ctags files
 tags
 TAGS
