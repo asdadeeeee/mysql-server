@@ -30,6 +30,9 @@ this program; if not, write to the Free Software Foundation, Inc.,
  Created 11/11/1995 Heikki Tuuri
  *******************************************************/
 
+#include "btr0btr.h"
+#include "trx0undo.h"
+#include "trace0trace.h"
 #include "ut0mutex.h"
 #include <cstdint>
 #include <math.h>
@@ -120,6 +123,11 @@ enum page_cleaner_state_t {
   Moved from FLUSHING by the worker. */
   PAGE_CLEANER_STATE_FINISHED
 };
+
+
+#ifdef use_my_page_without_flush
+static void buf_flush_write_complete_fast(buf_page_t *bpage);
+#endif /*use_my_page_without_flush*/
 
 /** Page cleaner request state for each buffer pool instance */
 struct page_cleaner_slot_t {
@@ -504,12 +512,15 @@ static inline lsn_t buf_flush_borrow_lsn(const buf_pool_t *buf_pool) {
 void buf_flush_insert_into_flush_list(
     buf_pool_t *buf_pool, /*!< buffer pool instance */
     buf_block_t *block,   /*!< in/out: block which is modified */
-    lsn_t lsn)            /*!< in: oldest modification */
+    lsn_t lsn,
+    bool insert)            /*!< in: oldest modification */
 {
   ut_ad(mutex_own(buf_page_get_mutex(&block->page)));
   ut_ad(log_sys != nullptr);
 
-  buf_flush_list_mutex_enter(buf_pool);
+  if (insert) {
+    buf_flush_list_mutex_enter(buf_pool);
+  }
 
   /* If we are in the recovery then we need to update the flush
   red-black tree as well. */
@@ -570,9 +581,14 @@ void buf_flush_insert_into_flush_list(
 
   block->page.set_oldest_lsn(lsn);
 
-  UT_LIST_ADD_FIRST(buf_pool->flush_list, &block->page);
+  if(insert){
 
-  incr_flush_list_size_in_bytes(block, buf_pool);
+    UT_LIST_ADD_FIRST(buf_pool->flush_list, &block->page);
+
+    incr_flush_list_size_in_bytes(block, buf_pool);
+  }
+
+
 
 #ifdef UNIV_DEBUG_VALGRIND
   void *p;
@@ -586,11 +602,13 @@ void buf_flush_insert_into_flush_list(
   UNIV_MEM_ASSERT_RW(p, block->page.size.physical());
 #endif /* UNIV_DEBUG_VALGRIND */
 
-#if defined UNIV_DEBUG || defined UNIV_BUF_DEBUG
-  ut_a(buf_flush_validate_skip(buf_pool));
-#endif /* UNIV_DEBUG || UNIV_BUF_DEBUG */
+  if(insert){
+    #if defined UNIV_DEBUG || defined UNIV_BUF_DEBUG
+      ut_a(buf_flush_validate_skip(buf_pool));
+    #endif /* UNIV_DEBUG || UNIV_BUF_DEBUG */
 
-  buf_flush_list_mutex_exit(buf_pool);
+      buf_flush_list_mutex_exit(buf_pool);
+  }
 }
 
 /** Inserts a modified block into the flush list in the right sorted position.
@@ -682,6 +700,8 @@ void buf_flush_insert_sorted_into_flush_list(
   buf_flush_list_mutex_exit(buf_pool);
 }
 
+
+
 bool buf_flush_ready_for_replace(buf_page_t *bpage) {
   ut_d(auto buf_pool = buf_pool_from_bpage(bpage));
   ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
@@ -702,9 +722,58 @@ bool buf_flush_ready_for_replace(buf_page_t *bpage) {
   if (bpage->was_stale()) {
     return true;
   }
+
+  #ifdef use_my_page_without_flush
+  if(is_special_page((buf_block_t*)bpage)){
+      std::lock_guard<std::mutex> m(my_page_in_file_set_mutex);
+      if(my_page_in_file_set.count(bpage->id) != 0){
+        if(bpage->is_dirty()){
+          // ib::info(ER_IB_MSG_13) << "skip flush page" << bpage->id;
+          buf_flush_write_complete_fast(bpage);
+        }
+        return true; 
+      }
+  }
+  #endif /* use_my_page_without_flush */
+
   return !bpage->is_dirty();
 }
+#ifdef use_my_page_without_flush
+bool is_special_page(buf_block_t *block){
+    bool special = false;
+    fil_space_t* space = ((buf_page_t*)block)->get_space();
+    if(space){
+      if(strncmp(space->name, "sbtest", 6) == 0){
+            // 判断是否为B+树叶子节点
+        const byte* frame =  block->frame;
+        ulint page_type = fil_page_get_type(frame);
+        
+        // index_id_t page_index_id(block->page.id.space(), btr_page_get_index_id(block->frame));
+        // dict_sys_mutex_enter();
+        // const dict_index_t* index = dict_index_find(page_index_id);
+        // dict_sys_mutex_exit();
 
+        if ((page_type == FIL_PAGE_INDEX ) &&
+             // index && index->is_clustered()  
+            page_is_leaf(frame)) {
+            special = true;
+        }
+      }
+    }
+    return special;
+}
+
+static void buf_flush_write_complete_fast(buf_page_t *bpage) {
+  ut_ad(bpage);
+  ut_ad(mutex_own(buf_page_get_mutex(bpage)));
+  ut_ad(bpage->in_flush_list);
+
+  ut_d(bpage->in_flush_list = false);
+
+  bpage->set_oldest_lsn(0);
+}
+
+#endif /* use_my_page_without_flush */
 /** Check if the block was modified and was ready for flushing.
 This is a common part of the logic of buf_flush_was_ready_for_flush() and
 buf_flush_ready_for_flush() which differ by the tolerance for stale result.
@@ -781,7 +850,7 @@ bool buf_flush_ready_for_flush(buf_page_t *bpage, buf_flush_t flush_type) {
 
 /** Remove a block from the flush list of modified blocks.
 @param[in]      bpage   pointer to the block in question */
-void buf_flush_remove(buf_page_t *bpage) {
+void buf_flush_remove(buf_page_t *bpage,bool remove) {
   buf_pool_t *buf_pool = buf_pool_from_bpage(bpage);
 
   ut_ad(mutex_own(buf_page_get_mutex(bpage)));
@@ -791,45 +860,50 @@ void buf_flush_remove(buf_page_t *bpage) {
 #endif
   ut_ad(bpage->in_flush_list);
 
-  buf_flush_list_mutex_enter(buf_pool);
+  if(remove){
+    buf_flush_list_mutex_enter(buf_pool);
 
-  /* Important that we adjust the hazard pointer before removing
-  the bpage from flush list. */
-  buf_pool->flush_hp.adjust(bpage);
-  buf_pool->oldest_hp.adjust(bpage);
+    /* Important that we adjust the hazard pointer before removing
+    the bpage from flush list. */
+    buf_pool->flush_hp.adjust(bpage);
+    buf_pool->oldest_hp.adjust(bpage);
 
-  switch (buf_page_get_state(bpage)) {
-    case BUF_BLOCK_POOL_WATCH:
-    case BUF_BLOCK_ZIP_PAGE:
-      /* Clean compressed pages should not be on the flush list */
-    case BUF_BLOCK_NOT_USED:
-    case BUF_BLOCK_READY_FOR_USE:
-    case BUF_BLOCK_MEMORY:
-    case BUF_BLOCK_REMOVE_HASH:
-      ut_error;
-      return;
-    case BUF_BLOCK_ZIP_DIRTY:
-      buf_page_set_state(bpage, BUF_BLOCK_ZIP_PAGE);
-      UT_LIST_REMOVE(buf_pool->flush_list, bpage);
-#if defined UNIV_DEBUG || defined UNIV_BUF_DEBUG
-      buf_LRU_insert_zip_clean(bpage);
-#endif /* UNIV_DEBUG || UNIV_BUF_DEBUG */
-      break;
-    case BUF_BLOCK_FILE_PAGE:
-      UT_LIST_REMOVE(buf_pool->flush_list, bpage);
-      break;
-  }
+    switch (buf_page_get_state(bpage)) {
+      case BUF_BLOCK_POOL_WATCH:
+      case BUF_BLOCK_ZIP_PAGE:
+        /* Clean compressed pages should not be on the flush list */
+      case BUF_BLOCK_NOT_USED:
+      case BUF_BLOCK_READY_FOR_USE:
+      case BUF_BLOCK_MEMORY:
+      case BUF_BLOCK_REMOVE_HASH:
+        ut_error;
+        return;
+      case BUF_BLOCK_ZIP_DIRTY:
+        buf_page_set_state(bpage, BUF_BLOCK_ZIP_PAGE);
+        UT_LIST_REMOVE(buf_pool->flush_list, bpage);
+  #if defined UNIV_DEBUG || defined UNIV_BUF_DEBUG
+        buf_LRU_insert_zip_clean(bpage);
+  #endif /* UNIV_DEBUG || UNIV_BUF_DEBUG */
+        break;
+      case BUF_BLOCK_FILE_PAGE:
+        UT_LIST_REMOVE(buf_pool->flush_list, bpage);
+        break;
+    }
 
-  /* If the flush_rbt is active then delete from there as well. */
-  if (buf_pool->flush_rbt != nullptr) {
-    buf_flush_delete_from_flush_rbt(bpage);
+    /* If the flush_rbt is active then delete from there as well. */
+    if (buf_pool->flush_rbt != nullptr) {
+      buf_flush_delete_from_flush_rbt(bpage);
+    }
+
+    buf_pool->stat.flush_list_bytes -= bpage->size.physical();
+
   }
 
   /* Must be done after we have removed it from the flush_rbt
   because we assert on in_flush_list in comparison function. */
   ut_d(bpage->in_flush_list = false);
 
-  buf_pool->stat.flush_list_bytes -= bpage->size.physical();
+
 
   bpage->set_clean();
 
@@ -845,7 +919,9 @@ void buf_flush_remove(buf_page_t *bpage) {
     bpage->reset_flush_observer();
   }
 
-  buf_flush_list_mutex_exit(buf_pool);
+  if(remove){
+    buf_flush_list_mutex_exit(buf_pool);
+  }
 }
 
 /** Remove a block from the flush list of modified blocks.
@@ -1012,7 +1088,36 @@ void buf_flush_write_complete(buf_page_t *bpage) {
 
   mutex_enter(&buf_pool->flush_state_mutex);
 
-  buf_flush_remove(bpage);
+  bool remove = true;
+  #ifdef use_my_page_without_flush
+  // if(is_special_page((buf_block_t *)bpage)){
+  //   std::lock_guard<std::mutex> m(my_page_in_file_set_mutex);
+  //   if(my_page_in_file_set.count(bpage->id) == 0){
+  //     my_page_in_file_set.insert(bpage->id);
+  //   }
+  // }
+  {
+   std::lock_guard<std::mutex> m(my_page_in_file_set_mutex);
+   bool is_special_leaf = is_special_page((buf_block_t *)bpage);
+    if(my_page_in_file_set.count(bpage->id) == 0){
+      // 如果count为0，且为叶子节点，照常加入set
+      if(is_special_leaf){
+        my_page_in_file_set.insert(bpage->id);
+      }
+    }else{
+      // 如果已在set中存在 说明曾经必然为叶子节点，且mtr提交时未真正加入flush list
+      if(!is_special_leaf){
+        // 现在不再是叶子节点 
+        my_page_in_file_set.erase(bpage->id);
+      }
+      remove = false;
+    }
+  }
+
+  #endif /* use_my_page_without_flush */
+
+
+  buf_flush_remove(bpage,remove);
 
   buf_page_set_io_fix(bpage, BUF_IO_NONE);
 
@@ -1419,22 +1524,6 @@ bool buf_flush_page(buf_pool_t *buf_pool, buf_page_t *bpage,
   }
 
   if (flush) {
-    #ifdef  use_my_page_without_flush
-    // fil_space_t* space = bpage->get_space();
-    // if(space){
-    //   if(strncmp(space->name, "sbtest", 6) == 0){
-    //         // 判断是否为B+树叶子节点
-    //     const byte* frame =  ((buf_block_t*)bpage)->frame;
-    //     ulint page_type = fil_page_get_type(frame);
-    //     if ((page_type == FIL_PAGE_INDEX ) && page_is_leaf(frame)) {
-    //         std::lock_guard<std::mutex> m(my_page_in_file_set_mutex);
-    //         if(my_page_in_file_set.find(bpage->id) != my_page_in_file_set.end()){
-    //             ib::info(ER_IB_MSG_125) << bpage->id << " in file " ;
-    //         }
-    //     }
-    //   }
-    // }
-    #endif 
 
     /* We are committed to flushing by the time we get here */
 
@@ -1883,6 +1972,7 @@ static ulint buf_flush_LRU_list_batch(buf_pool_t *buf_pool, ulint max) {
        free_len < srv_LRU_scan_depth + withdraw_depth &&
        lru_len > BUF_LRU_MIN_LEN;
        ++scanned, bpage = buf_pool->lru_hp.get()) {
+    STRACE(TEST, BEGIN);
     ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
 
     auto prev = UT_LIST_GET_PREV(LRU, bpage);
@@ -1908,45 +1998,45 @@ static ulint buf_flush_LRU_list_batch(buf_pool_t *buf_pool, ulint max) {
           mutex_exit(block_mutex);
         }
       }
-#ifndef use_my_page_without_flush
+// #ifndef use_my_page_without_flush
       else if (acquired && buf_flush_ready_for_flush(bpage, BUF_FLUSH_LRU)) {
         /* Block is ready for flush. Dispatch an IO request. The IO helper
         thread will put it on the free list in the IO completion routine. */
         mutex_exit(block_mutex);
         buf_flush_page_and_try_neighbors(bpage, BUF_FLUSH_LRU, max, &count);
       }
-#else
-      else if (acquired) {
-        fil_space_t *space = bpage->get_space();
-        const byte *frame = ((buf_block_t *)bpage)->frame;
-        ulint page_type = fil_page_get_type(frame);
-        if (space && strncmp(space->name, "sbtest", 6) == 0 &&
-            page_type == FIL_PAGE_INDEX && page_is_leaf(frame) &&
-            my_page_in_file_set.count(bpage->id) != 0) {
-          [[maybe_unused]] auto page_id = bpage->id;
-          if(bpage->is_dirty() ){
-            buf_flush_remove(bpage);
-          }
-          // bpage->set_clean();
-          if (buf_LRU_free_page(bpage, true)) {
-            ib::info(ER_IB_MSG_15) << "force free page " << page_id;
-            ++evict_count;
-            mutex_enter(&buf_pool->LRU_list_mutex);
-          } else {
-            mutex_exit(block_mutex);
-          }
-        } else if (buf_flush_ready_for_flush(bpage, BUF_FLUSH_LRU)) {
-          /* Block is ready for flush. Dispatch an IO request. The IO helper
-          thread will put it on the free list in the IO completion routine. */
-          mutex_exit(block_mutex);
-          buf_flush_page_and_try_neighbors(bpage, BUF_FLUSH_LRU, max, &count);
-        } else {
-          /* Can't evict or dispatch this block. Go to previous. */
-          mutex_exit(block_mutex);
-          ut_ad(buf_pool->lru_hp.is_hp(prev));
-        }
-      }
-#endif
+// #else
+//       else if (acquired) {
+//         fil_space_t *space = bpage->get_space();
+//         const byte *frame = ((buf_block_t *)bpage)->frame;
+//         ulint page_type = fil_page_get_type(frame);
+//         if (space && strncmp(space->name, "sbtest", 6) == 0 &&
+//             page_type == FIL_PAGE_INDEX && page_is_leaf(frame) &&
+//             my_page_in_file_set.count(bpage->id) != 0) {
+//           [[maybe_unused]] auto page_id = bpage->id;
+//           if(bpage->is_dirty() ){
+//             buf_flush_remove(bpage);
+//           }
+//           // bpage->set_clean();
+//           if (buf_LRU_free_page(bpage, true)) {
+//             ib::info(ER_IB_MSG_15) << "force free page " << page_id;
+//             ++evict_count;
+//             mutex_enter(&buf_pool->LRU_list_mutex);
+//           } else {
+//             mutex_exit(block_mutex);
+//           }
+//         } else if (buf_flush_ready_for_flush(bpage, BUF_FLUSH_LRU)) {
+//           /* Block is ready for flush. Dispatch an IO request. The IO helper
+//           thread will put it on the free list in the IO completion routine. */
+//           mutex_exit(block_mutex);
+//           buf_flush_page_and_try_neighbors(bpage, BUF_FLUSH_LRU, max, &count);
+//         } else {
+//           /* Can't evict or dispatch this block. Go to previous. */
+//           mutex_exit(block_mutex);
+//           ut_ad(buf_pool->lru_hp.is_hp(prev));
+//         }
+//       }
+// #endif
       else if (!acquired) {
         ut_ad(buf_pool->lru_hp.is_hp(prev));
       } else {
@@ -1961,6 +2051,7 @@ static ulint buf_flush_LRU_list_batch(buf_pool_t *buf_pool, ulint max) {
 
     free_len = UT_LIST_GET_LEN(buf_pool->free);
     lru_len = UT_LIST_GET_LEN(buf_pool->LRU);
+    STRACE(TEST, END);
   }
 
   buf_pool->lru_hp.set(nullptr);
@@ -2049,27 +2140,27 @@ static ulint buf_do_flush_list_batch(buf_pool_t *buf_pool, ulint min_n,
     prev = UT_LIST_GET_PREV(list, bpage);
     buf_pool->flush_hp.set(prev);
 
-#ifdef use_my_page_without_flush
-    [[maybe_unused]] bool flushed = false;
-    fil_space_t *space = bpage->get_space();
-    const byte *frame = ((buf_block_t *)bpage)->frame;
-    ulint page_type = fil_page_get_type(frame);
-    if(space && strncmp(space->name, "sbtest", 6) == 0 &&
-        page_type == FIL_PAGE_INDEX && page_is_leaf(frame) &&
-        my_page_in_file_set.count(bpage->id) != 0){
-      buf_flush_remove_with_flush_list_mutex(bpage);
-      ib::info(ER_IB_MSG_15) << "skip flush " << bpage->id;
-      flushed = true;
-    }
-    else{
-      flushed = buf_flush_page_and_try_neighbors(bpage, BUF_FLUSH_LIST, min_n, &count);
-    }
-#else
+// #ifdef use_my_page_without_flush
+//     [[maybe_unused]] bool flushed = false;
+//     fil_space_t *space = bpage->get_space();
+//     const byte *frame = ((buf_block_t *)bpage)->frame;
+//     ulint page_type = fil_page_get_type(frame);
+//     if(space && strncmp(space->name, "sbtest", 6) == 0 &&
+//         page_type == FIL_PAGE_INDEX && page_is_leaf(frame) &&
+//         my_page_in_file_set.count(bpage->id) != 0){
+//       buf_flush_remove_with_flush_list_mutex(bpage);
+//       ib::info(ER_IB_MSG_15) << "skip flush " << bpage->id;
+//       flushed = true;
+//     }
+//     else{
+//       flushed = buf_flush_page_and_try_neighbors(bpage, BUF_FLUSH_LIST, min_n, &count);
+//     }
+// #else
     #ifdef UNIV_DEBUG
       bool flushed =
     #endif /* UNIV_DEBUG */
             buf_flush_page_and_try_neighbors(bpage, BUF_FLUSH_LIST, min_n, &count);
-#endif /* use_my_page_without_flush */
+// #endif /* use_my_page_without_flush */
     
     ut_ad(flushed || buf_pool->flush_hp.is_hp(prev));
     --len;
@@ -2352,19 +2443,19 @@ bool buf_flush_single_page_from_LRU(buf_pool_t *buf_pool) {
       auto block_mutex = buf_page_get_mutex(bpage);
       mutex_enter(block_mutex);
 
-      #ifdef use_my_page_without_flush
-      if(bpage->is_dirty()){
-        fil_space_t *space = bpage->get_space();
-        const byte *frame = ((buf_block_t *)bpage)->frame;
-        ulint page_type = fil_page_get_type(frame);
-        if (space && strncmp(space->name, "sbtest", 6) == 0 &&
-            page_type == FIL_PAGE_INDEX && page_is_leaf(frame) &&
-            my_page_in_file_set.count(bpage->id) != 0 ){
-          ib::info(ER_IB_MSG_15) << "force clean" << bpage->id;
-          buf_flush_remove(bpage);
-        }
-      }
-      #endif
+      // #ifdef use_my_page_without_flush
+      // if(bpage->is_dirty()){
+      //   fil_space_t *space = bpage->get_space();
+      //   const byte *frame = ((buf_block_t *)bpage)->frame;
+      //   ulint page_type = fil_page_get_type(frame);
+      //   if (space && strncmp(space->name, "sbtest", 6) == 0 &&
+      //       page_type == FIL_PAGE_INDEX && page_is_leaf(frame) &&
+      //       my_page_in_file_set.count(bpage->id) != 0 ){
+      //     ib::info(ER_IB_MSG_15) << "force clean" << bpage->id;
+      //     buf_flush_remove(bpage);
+      //   }
+      // }
+      // #endif
 
       if (buf_flush_ready_for_replace(bpage)) {
         /* block is ready for eviction i.e., it is

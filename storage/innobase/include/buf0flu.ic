@@ -40,7 +40,8 @@ this program; if not, write to the Free Software Foundation, Inc.,
 void buf_flush_insert_into_flush_list(
     buf_pool_t *buf_pool, /*!< buffer pool instance */
     buf_block_t *block,   /*!< in/out: block which is modified */
-    lsn_t lsn);           /*!< in: oldest modification */
+    lsn_t lsn,
+    bool insert = true);           /*!< in: oldest modification */
 
 /** Inserts a modified block into the flush list in the right sorted position.
  This function is used by recovery, because there the modifications do not
@@ -78,6 +79,18 @@ static inline void buf_flush_note_modification(
 
   mutex_enter(&block->mutex);
 
+  bool insert = true;
+  #ifdef use_my_page_without_flush
+  // 跳过已经在my_page_in_file_set中的页
+  if(is_special_page(block)) {
+    std::lock_guard<std::mutex> m(my_page_in_file_set_mutex);
+    if(my_page_in_file_set.count(block->get_page_id()) != 0){
+      insert = false;
+    }
+  }
+  #endif
+
+
   if (end_lsn != 0) {
     ut_ad(block->page.get_newest_lsn() <= end_lsn);
     block->page.set_newest_lsn(end_lsn);
@@ -100,7 +113,7 @@ static inline void buf_flush_note_modification(
   if (!block->page.is_dirty()) {
     auto buf_pool = buf_pool_from_block(block);
 
-    buf_flush_insert_into_flush_list(buf_pool, block, start_lsn);
+    buf_flush_insert_into_flush_list(buf_pool, block, start_lsn,insert);
   } else if (start_lsn != 0) {
     ut_ad(block->page.get_oldest_lsn() <= start_lsn);
   }

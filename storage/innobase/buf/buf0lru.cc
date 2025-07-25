@@ -2083,7 +2083,9 @@ void buf_LRU_block_free_non_file_page(buf_block_t *block) {
   } else {
     buf_block_set_state(block, BUF_BLOCK_NOT_USED);
     mutex_enter(&buf_pool->free_list_mutex);
+
     UT_LIST_ADD_FIRST(buf_pool->free, &block->page);
+    
     ut_d(block->page.in_free_list = true);
     ut_ad(!block->page.someone_has_io_responsibility());
     mutex_exit(&buf_pool->free_list_mutex);

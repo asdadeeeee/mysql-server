@@ -5752,22 +5752,6 @@ bool buf_page_io_complete(buf_page_t *bpage, bool evict) {
         mutex_exit(&buf_pool->LRU_list_mutex);
       }
 
-      #ifdef use_my_page_without_flush
-      fil_space_t* space = bpage->get_space();
-      if(space){
-        if(strncmp(space->name, "sbtest", 6) == 0){
-          const byte* frame =  ((buf_block_t*)bpage)->frame;
-          ulint page_type = fil_page_get_type(frame);
-          if ((page_type == FIL_PAGE_INDEX ) && page_is_leaf(frame)) {
-              std::lock_guard<std::mutex> m(my_page_in_file_set_mutex);
-              if(my_page_in_file_set.count(bpage->id) == 0){
-                my_page_in_file_set.insert(bpage->id);
-              }
-          }
-        }
-      }
-      #endif /* use_my_page_without_flush */
-
       break;
     }
 

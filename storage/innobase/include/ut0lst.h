@@ -292,9 +292,12 @@ UT_LIST_NODE_GETTER_DEFINITION(t,m) once t::m is defined. */
  @param elem the element to add */
 template <typename List>
 void ut_list_prepend(List &list, typename List::elem_type *elem) {
+
   auto &elem_node = List::get_node(*elem);
 
   ut_ad(UT_LIST_IS_INITIALISED(list));
+
+  ut_ad(ut_list_exists(list, elem) == false);
 
   elem_node.prev = nullptr;
   elem_node.next = list.first_element;
@@ -328,6 +331,8 @@ void ut_list_append(List &list, typename List::elem_type *elem) {
   auto &elem_node = List::get_node(*elem);
 
   ut_ad(UT_LIST_IS_INITIALISED(list));
+
+  ut_ad(ut_list_exists(list, elem) == false);
 
   elem_node.next = nullptr;
   elem_node.prev = list.last_element;
@@ -396,6 +401,8 @@ template <typename List>
 void ut_list_remove(List &list, typename List::elem_type *elem) {
   ut_a(list.get_length() > 0);
   ut_ad(UT_LIST_IS_INITIALISED(list));
+
+  ut_ad(ut_list_exists(list, elem) == true);
 
   auto &node = List::get_node(*elem);
   if (node.next != nullptr) {

@@ -58,7 +58,7 @@ class Alter_stage;
 
 /** Remove a block from the flush list of modified blocks.
 @param[in]      bpage   pointer to the block in question */
-void buf_flush_remove(buf_page_t *bpage);
+void buf_flush_remove(buf_page_t *bpage,bool remove = true);
 
 void buf_flush_remove_with_flush_list_mutex(buf_page_t *bpage);
 
@@ -182,6 +182,8 @@ LRU list and block mutexes.
                         in the LRU list
 @return true if can replace immediately */
 bool buf_flush_ready_for_replace(buf_page_t *bpage);
+
+[[maybe_unused]] bool is_special_page(buf_block_t *block);
 
 #ifdef UNIV_DEBUG
 struct SYS_VAR;
