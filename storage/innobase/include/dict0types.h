@@ -261,6 +261,18 @@ class index_id_t {
   space_index_t m_index_id;
 };
 
+namespace std {
+template <>
+struct hash<index_id_t> {
+    std::size_t operator()(const index_id_t& id) const noexcept {
+        std::size_t h1 = std::hash<decltype(id.m_space_id)>()(id.m_space_id);
+        std::size_t h2 = std::hash<decltype(id.m_index_id)>()(id.m_index_id);
+        // 经典hash合并方式
+        return h1 ^ (h2 << 1);
+    }
+};
+}
+
 /** Display an index identifier.
 @param[in,out]  out     the output stream
 @param[in]      id      index identifier

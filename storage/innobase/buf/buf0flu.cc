@@ -748,14 +748,25 @@ bool is_special_page(buf_block_t *block){
         const byte* frame =  block->frame;
         ulint page_type = fil_page_get_type(frame);
         
-        // index_id_t page_index_id(block->page.id.space(), btr_page_get_index_id(block->frame));
-        // dict_sys_mutex_enter();
-        // const dict_index_t* index = dict_index_find(page_index_id);
-        // dict_sys_mutex_exit();
+        index_id_t page_index_id(block->page.id.space(), btr_page_get_index_id(block->frame));
+        
+        if(my_index_map.count(page_index_id) == 0){
+          dict_sys_mutex_enter();
+          const dict_index_t* index = dict_index_find(page_index_id);
+          dict_sys_mutex_exit();
+          if(index->is_clustered()){
+            my_index_map[page_index_id] = true;
+          }else{
+            my_index_map[page_index_id] = false;
+          }
+        }
+        bool is_cluster = my_index_map[page_index_id];
 
-        if ((page_type == FIL_PAGE_INDEX ) &&
+
+
+        if (is_cluster && (page_type == FIL_PAGE_INDEX ) &&
              // index && index->is_clustered()  
-            page_is_leaf(frame)) {
+            (page_is_leaf(frame))) {
             special = true;
         }
       }
@@ -1972,9 +1983,7 @@ static ulint buf_flush_LRU_list_batch(buf_pool_t *buf_pool, ulint max) {
        free_len < srv_LRU_scan_depth + withdraw_depth &&
        lru_len > BUF_LRU_MIN_LEN;
        ++scanned, bpage = buf_pool->lru_hp.get()) {
-    STRACE(TEST, BEGIN);
     ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
-
     auto prev = UT_LIST_GET_PREV(LRU, bpage);
     buf_pool->lru_hp.set(prev);
 
@@ -2051,7 +2060,6 @@ static ulint buf_flush_LRU_list_batch(buf_pool_t *buf_pool, ulint max) {
 
     free_len = UT_LIST_GET_LEN(buf_pool->free);
     lru_len = UT_LIST_GET_LEN(buf_pool->LRU);
-    STRACE(TEST, END);
   }
 
   buf_pool->lru_hp.set(nullptr);
@@ -2095,7 +2103,9 @@ static ulint buf_do_LRU_batch(buf_pool_t *buf_pool, ulint max) {
   }
 
   if (max > count) {
+    STRACE(LRU, BEGIN);
     count += buf_flush_LRU_list_batch(buf_pool, max - count);
+    STRACE(LRU, END);
   }
 
   return (count);
@@ -2428,6 +2438,7 @@ bool buf_flush_single_page_from_LRU(buf_pool_t *buf_pool) {
 
   for (bpage = buf_pool->single_scan_itr.start(), scanned = 0, freed = false;
        bpage != nullptr; ++scanned, bpage = buf_pool->single_scan_itr.get()) {
+    flush_scan_during_get_call_count++;
     ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
 
     auto prev = UT_LIST_GET_PREV(LRU, bpage);

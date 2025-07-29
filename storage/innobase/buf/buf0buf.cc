@@ -48,6 +48,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "my_dbug.h"
 #include "page0size.h"
 #include <mutex>
+#include <unordered_map>
 #ifndef UNIV_HOTBACKUP
 #include "btr0sea.h"
 #include "buf0buddy.h"
@@ -352,8 +353,41 @@ be effective only if PFS_GROUP_BUFFER_SYNC is defined. */
 std::thread::id my_page_in_file_thread_id{};
 
 std::unordered_set<page_id_t> my_page_in_file_set;
+
+std::unordered_map<index_id_t, bool> my_index_map;
 std::mutex my_page_in_file_set_mutex;
 #endif /* use_my_page_without_flush */
+
+std::atomic<uint64_t> free_call_count{0};
+std::atomic<uint64_t> get_call_count{0};
+std::atomic<uint64_t> free_scan_during_get_call_count{0};
+std::atomic<uint64_t> flush_scan_during_get_call_count{0};
+void print_avg_calls() {
+    static uint64_t free_last_count = 0;
+    static uint64_t get_last_count = 0;
+    static uint64_t free_scan_during_get_last_count = 0;
+    static uint64_t flush_scan_during_get_last_count = 0;
+    printf("[STAT] print_avg_calls START!!!!!!!\n");
+    while (true) {
+        std::this_thread::sleep_for(std::chrono::seconds(5));
+        uint64_t free_now = free_call_count.load();
+        uint64_t get_now = get_call_count.load();
+        uint64_t free_scan_during_get_now = free_scan_during_get_call_count.load();
+        uint64_t flush_scan_during_get_now = flush_scan_during_get_call_count.load();
+        uint64_t get_diff = get_now - get_last_count;
+        get_last_count = get_now;
+        uint64_t flush_scan_during_get_diff = flush_scan_during_get_now - flush_scan_during_get_last_count;
+        flush_scan_during_get_last_count = flush_scan_during_get_now;
+        uint64_t free_scan_during_get_diff = free_scan_during_get_now - free_scan_during_get_last_count;
+        free_scan_during_get_last_count = free_scan_during_get_now;
+        uint64_t free_diff = free_now - free_last_count;
+        free_last_count = free_now;
+        printf("[STAT] called FREE_ADD %.2f | GET_FREE_BLOCK %.2f | FREE_SCAN_DURING_GET %.2f | FLUSH_SCAN_DURING_GET %.2f times/sec in last 5s\n"
+          , free_diff / 5.0 , get_diff / 5.0 , free_scan_during_get_diff / 5.0,flush_scan_during_get_diff / 5.0);
+    }
+}
+
+
 
 /** Macro to determine whether the read of write counter is used depending
 on the io_type */

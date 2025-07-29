@@ -88,7 +88,7 @@ static inline void buf_flush_note_modification(
       insert = false;
     }
   }
-  #endif
+  #endif /*use_my_page_without_flush*/
 
 
   if (end_lsn != 0) {

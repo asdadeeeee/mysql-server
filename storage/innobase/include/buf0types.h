@@ -271,4 +271,6 @@ struct hash<page_id_t> {
 };
 }
 
+
+
 #endif /* buf0types.h */

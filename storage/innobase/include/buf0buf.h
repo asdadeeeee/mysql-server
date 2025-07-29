@@ -56,8 +56,16 @@ this program; if not, write to the Free Software Foundation, Inc.,
 extern std::thread::id my_page_in_file_thread_id;
 
 extern std::unordered_set<page_id_t> my_page_in_file_set;
+extern std::unordered_map<index_id_t, bool> my_index_map;
 extern std::mutex my_page_in_file_set_mutex;
 #endif /* use_my_page_without_flush */
+
+extern std::atomic<uint64_t> free_call_count;
+extern std::atomic<uint64_t> get_call_count;
+extern std::atomic<uint64_t> free_scan_during_get_call_count;
+extern std::atomic<uint64_t> flush_scan_during_get_call_count;
+void print_avg_calls();
+
 
 // Forward declaration
 struct fil_addr_t;

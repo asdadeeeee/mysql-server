@@ -53,6 +53,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "srv0srv.h"
 #include "sync0rw.h"
 #include "trx0trx.h"
+#include "trace0trace.h"
 #include "ut0byte.h"
 #include "ut0rnd.h"
 
@@ -1114,10 +1115,11 @@ static bool buf_LRU_free_from_common_LRU_list(buf_pool_t *buf_pool,
   bool freed{};
   ulint scanned{};
 
-  for (buf_page_t *bpage = buf_pool->lru_scan_itr.start();
+  for (buf_page_t *bpage = buf_pool->lru_scan_itr.start(); // 非最old
        bpage != nullptr && !freed &&
        (scan_all || scanned < BUF_LRU_SEARCH_SCAN_THRESHOLD);
        ++scanned, bpage = buf_pool->lru_scan_itr.get()) {
+    free_scan_during_get_call_count++;
     ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
     auto prev = UT_LIST_GET_PREV(LRU, bpage);
     auto block_mutex = buf_page_get_mutex(bpage);
@@ -1156,6 +1158,52 @@ static bool buf_LRU_free_from_common_LRU_list(buf_pool_t *buf_pool,
       break;
     }
   }
+  // buf_page_t *bpage;
+  //   for (bpage = UT_LIST_GET_LAST(buf_pool->LRU); // mod start
+  //      bpage != nullptr && !freed &&
+  //      (scan_all || scanned < BUF_LRU_SEARCH_SCAN_THRESHOLD);
+  //      ++scanned, bpage = buf_pool->lru_scan_itr.get()) {
+  //   free_scan_during_get_call_count++;
+  //   ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
+  //   auto prev = UT_LIST_GET_PREV(LRU, bpage);
+  //   auto block_mutex = buf_page_get_mutex(bpage);
+
+  //   buf_pool->lru_scan_itr.set(prev);
+
+  //   ut_ad(bpage->in_LRU_list);
+  //   ut_ad(buf_page_in_file(bpage));
+
+  //   const auto accessed = buf_page_is_accessed(bpage);
+
+  //   if (bpage->was_stale()) {
+  //     freed = buf_page_free_stale(buf_pool, bpage);
+  //   } else {
+  //     mutex_enter(block_mutex);
+
+  //     if (buf_flush_ready_for_replace(bpage)) {
+  //       freed = buf_LRU_free_page(bpage, true);
+  //     }
+
+  //     if (!freed) {
+  //       mutex_exit(block_mutex);
+  //     }
+  //   }
+
+  //   if (freed && accessed == std::chrono::steady_clock::time_point{}) {
+  //     /* Keep track of pages that are evicted without
+  //     ever being accessed. This gives us a measure of
+  //     the effectiveness of readahead */
+  //     ++buf_pool->stat.n_ra_pages_evicted;
+  //   }
+
+  //   ut_ad(!mutex_own(block_mutex));
+
+  //   if (freed) {
+  //     break;
+  //   }
+  // }
+  // buf_pool->lru_scan_itr.set(nullptr);
+
 
   if (scanned) {
     MONITOR_INC_VALUE_CUMULATIVE(MONITOR_LRU_SEARCH_SCANNED,
@@ -1185,7 +1233,9 @@ bool buf_LRU_scan_and_free_block(buf_pool_t *buf_pool, bool scan_all) {
   }
 
   if (!freed) {
+    STRACE(SINGLE, BEGIN);
     freed = buf_LRU_free_from_common_LRU_list(buf_pool, scan_all);
+    STRACE(SINGLE, END);
   }
 
   if (!freed) {
@@ -1224,6 +1274,7 @@ The block is taken off the free list.  If it is empty, returns NULL.
 @param[in]      buf_pool        buffer pool instance
 @return a free control block, or NULL if the buf_block->free list is empty */
 buf_block_t *buf_LRU_get_free_only(buf_pool_t *buf_pool) {
+  get_call_count++;
   buf_block_t *block;
 
   mutex_enter(&buf_pool->free_list_mutex);
@@ -2084,6 +2135,8 @@ void buf_LRU_block_free_non_file_page(buf_block_t *block) {
     buf_block_set_state(block, BUF_BLOCK_NOT_USED);
     mutex_enter(&buf_pool->free_list_mutex);
 
+
+    free_call_count++;
     UT_LIST_ADD_FIRST(buf_pool->free, &block->page);
     
     ut_d(block->page.in_free_list = true);
