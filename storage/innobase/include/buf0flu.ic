@@ -84,7 +84,9 @@ static inline void buf_flush_note_modification(
   // 跳过已经在my_page_in_file_set中的页
   if(is_special_page(block)) {
     std::lock_guard<std::mutex> m(my_page_in_file_set_mutex);
-    if(my_page_in_file_set.count(block->get_page_id()) != 0){
+    if( // my_page_in_file_set.count(block->get_page_id()) != 0 && 
+        srv_free_without_flush
+      ){
       insert = false;
     }
   }

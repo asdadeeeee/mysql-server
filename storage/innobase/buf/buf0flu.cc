@@ -724,11 +724,13 @@ bool buf_flush_ready_for_replace(buf_page_t *bpage) {
   }
 
   #ifdef use_my_page_without_flush
-  if(is_special_page((buf_block_t*)bpage)){
-      std::lock_guard<std::mutex> m(my_page_in_file_set_mutex);
-      if(my_page_in_file_set.count(bpage->id) != 0){
+  if(is_special_page((buf_block_t*)bpage)){//modify
+      // std::lock_guard<std::mutex> m(my_page_in_file_set_mutex);
+      if(// my_page_in_file_set.count(bpage->id) != 0 && 
+          srv_free_without_flush
+        ){
         if(bpage->is_dirty()){
-          // ib::info(ER_IB_MSG_13) << "skip flush page" << bpage->id;
+          ib::info(ER_IB_MSG_13) << "skip flush page" << bpage->id;
           buf_flush_write_complete_fast(bpage);
         }
         return true; 
@@ -750,21 +752,21 @@ bool is_special_page(buf_block_t *block){
         
         index_id_t page_index_id(block->page.id.space(), btr_page_get_index_id(block->frame));
         
-        if(my_index_map.count(page_index_id) == 0){
-          dict_sys_mutex_enter();
-          const dict_index_t* index = dict_index_find(page_index_id);
-          dict_sys_mutex_exit();
-          if(index->is_clustered()){
-            my_index_map[page_index_id] = true;
-          }else{
-            my_index_map[page_index_id] = false;
-          }
-        }
-        bool is_cluster = my_index_map[page_index_id];
+        // if(my_index_map.count(page_index_id) == 0){
+        //   dict_sys_mutex_enter();
+        //   const dict_index_t* index = dict_index_find(page_index_id);
+        //   dict_sys_mutex_exit();
+        //   if(index->is_clustered()){
+        //     my_index_map[page_index_id] = true;
+        //   }else{
+        //     my_index_map[page_index_id] = false;
+        //   }
+        // }
+        // bool is_cluster = my_index_map[page_index_id];
 
 
 
-        if (is_cluster && (page_type == FIL_PAGE_INDEX ) &&
+        if ((page_type == FIL_PAGE_INDEX ) &&
              // index && index->is_clustered()  
             (page_is_leaf(frame))) {
             special = true;
@@ -1108,19 +1110,25 @@ void buf_flush_write_complete(buf_page_t *bpage) {
   //   }
   // }
   {
-   std::lock_guard<std::mutex> m(my_page_in_file_set_mutex);
+   // std::lock_guard<std::mutex> m(my_page_in_file_set_mutex);
    bool is_special_leaf = is_special_page((buf_block_t *)bpage);
-    if(my_page_in_file_set.count(bpage->id) == 0){
-      // 如果count为0，且为叶子节点，照常加入set
-      if(is_special_leaf){
-        my_page_in_file_set.insert(bpage->id);
-      }
-    }else{
-      // 如果已在set中存在 说明曾经必然为叶子节点，且mtr提交时未真正加入flush list
-      if(!is_special_leaf){
-        // 现在不再是叶子节点 
-        my_page_in_file_set.erase(bpage->id);
-      }
+    // if(my_page_in_file_set.count(bpage->id) == 0){
+    //   // 如果count为0，且为叶子节点，照常加入set
+    //   if(is_special_leaf){
+    //     my_page_in_file_set.insert(bpage->id);
+    //   }
+    // }else{
+    //   // 如果已在set中存在 说明曾经必然为叶子节点，且mtr提交时未真正加入flush list
+    //   if(!is_special_leaf){
+    //     // 现在不再是叶子节点 
+    //     my_page_in_file_set.erase(bpage->id);
+    //   }
+    //   if(srv_free_without_flush){
+    //     remove = false;
+    //   }
+      
+    // }
+    if(is_special_leaf && srv_free_without_flush){
       remove = false;
     }
   }
@@ -1972,15 +1980,15 @@ static ulint buf_flush_LRU_list_batch(buf_pool_t *buf_pool, ulint max) {
   ulint scanned = 0;
   ulint evict_count = 0;
   ulint count = 0;
-  ulint free_len = UT_LIST_GET_LEN(buf_pool->free);
+  [[maybe_unused]] ulint free_len = UT_LIST_GET_LEN(buf_pool->free);
   ulint lru_len = UT_LIST_GET_LEN(buf_pool->LRU);
-  ulint withdraw_depth;
+  [[maybe_unused]] ulint withdraw_depth;
 
   withdraw_depth = buf_get_withdraw_depth(buf_pool);
 
   for (bpage = UT_LIST_GET_LAST(buf_pool->LRU);
        bpage != nullptr && count + evict_count < max &&
-       free_len < srv_LRU_scan_depth + withdraw_depth &&
+       // free_len < srv_LRU_scan_depth + withdraw_depth && //modify
        lru_len > BUF_LRU_MIN_LEN;
        ++scanned, bpage = buf_pool->lru_hp.get()) {
     ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
@@ -2008,7 +2016,7 @@ static ulint buf_flush_LRU_list_batch(buf_pool_t *buf_pool, ulint max) {
         }
       }
 // #ifndef use_my_page_without_flush
-      else if (acquired && buf_flush_ready_for_flush(bpage, BUF_FLUSH_LRU)) {
+      else if (acquired && buf_flush_ready_for_flush(bpage, BUF_FLUSH_LRU)) { //modify 取消这一步
         /* Block is ready for flush. Dispatch an IO request. The IO helper
         thread will put it on the free list in the IO completion routine. */
         mutex_exit(block_mutex);
@@ -3260,7 +3268,7 @@ static ulint pc_flush_slot(void) {
       const auto lru_start = std::chrono::steady_clock::now();
 
       /* Flush pages from end of LRU if required */
-      slot->n_flushed_lru = buf_flush_LRU_list(buf_pool);
+      slot->n_flushed_lru = buf_flush_LRU_list(buf_pool); //modify
 
       lru_time = std::chrono::steady_clock::now() - lru_start;
       lru_pass = 1;
@@ -3274,7 +3282,7 @@ static ulint pc_flush_slot(void) {
 
           slot->succeeded_list = buf_flush_do_batch(
               buf_pool, BUF_FLUSH_LIST, slot->n_pages_requested,
-              page_cleaner->lsn_limit, &slot->n_flushed_list);
+              page_cleaner->lsn_limit, &slot->n_flushed_list); //modify 调整顺序
 
           flush_list_time = std::chrono::steady_clock::now() - flush_list_start;
           list_pass = 1;

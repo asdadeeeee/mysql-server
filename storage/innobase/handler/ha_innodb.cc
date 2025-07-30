@@ -22349,6 +22349,11 @@ static MYSQL_SYSVAR_ULONG(lru_scan_depth, srv_LRU_scan_depth,
                           PLUGIN_VAR_RQCMDARG,
                           "How deep to scan LRU to keep it clean", nullptr,
                           nullptr, 1024, 100, ~0UL, 0);
+static MYSQL_SYSVAR_BOOL(
+    free_without_flush, srv_free_without_flush, PLUGIN_VAR_OPCMDARG,
+    "Allow freeing resources without flushing to disk. "
+    "Default is OFF (false).",
+    nullptr, nullptr, false);
 
 static MYSQL_SYSVAR_ULONG(flush_neighbors, srv_flush_neighbors,
                           PLUGIN_VAR_OPCMDARG,
@@ -23127,6 +23132,7 @@ static SYS_VAR *innobase_system_variables[] = {
     MYSQL_SYSVAR(buffer_pool_load_abort),
     MYSQL_SYSVAR(buffer_pool_load_at_startup),
     MYSQL_SYSVAR(lru_scan_depth),
+    MYSQL_SYSVAR(free_without_flush),
     MYSQL_SYSVAR(flush_neighbors),
     MYSQL_SYSVAR(checksum_algorithm),
     MYSQL_SYSVAR(log_checksums),

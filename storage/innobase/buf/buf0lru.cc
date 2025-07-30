@@ -1115,7 +1115,7 @@ static bool buf_LRU_free_from_common_LRU_list(buf_pool_t *buf_pool,
   bool freed{};
   ulint scanned{};
 
-  for (buf_page_t *bpage = buf_pool->lru_scan_itr.start(); // 非最old
+  for (buf_page_t *bpage = buf_pool->lru_scan_itr.start(); //modify  使其从头开始遍历且遍历整个LRU
        bpage != nullptr && !freed &&
        (scan_all || scanned < BUF_LRU_SEARCH_SCAN_THRESHOLD);
        ++scanned, bpage = buf_pool->lru_scan_itr.get()) {
@@ -1398,7 +1398,7 @@ we put it to free list to be used.
 buf_block_t *buf_LRU_get_free_block(buf_pool_t *buf_pool) {
   buf_block_t *block = nullptr;
   bool freed = false;
-  ulint n_iterations = 0;
+  ulint n_iterations = 0;  //modify
   ulint flush_failures = 0;
   bool started_monitor = false;
 
@@ -1425,6 +1425,11 @@ loop:
   }
 
   MONITOR_INC(MONITOR_LRU_GET_FREE_LOOPS);
+
+  // if (n_iterations > 1) { //modify
+  //   MONITOR_INC(MONITOR_LRU_GET_FREE_WAITS);
+  //   std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  // }
 
   freed = false;
   os_rmb;

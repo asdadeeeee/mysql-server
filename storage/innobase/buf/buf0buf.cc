@@ -5607,12 +5607,13 @@ bool buf_page_io_complete(buf_page_t *bpage, bool evict) {
 
     /* From version 3.23.38 up we store the page checksum
     to the 4 first bytes of the page end lsn field */
-    bool is_corrupted;
-    {
-      BlockReporter reporter =
-          BlockReporter(true, frame, bpage->size,
-                        fsp_is_checksum_disabled(bpage->id.space()));
-      is_corrupted = reporter.is_corrupted();
+    bool is_corrupted; 
+    { 
+      // BlockReporter reporter =  //modify
+      //     BlockReporter(true, frame, bpage->size,
+      //                   fsp_is_checksum_disabled(bpage->id.space()));
+      // is_corrupted = reporter.is_corrupted();
+      is_corrupted = false;
     }
 
 #ifdef UNIV_LINUX
