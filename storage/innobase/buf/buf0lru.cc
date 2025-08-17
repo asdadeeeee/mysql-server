@@ -1119,6 +1119,7 @@ static bool buf_LRU_free_from_common_LRU_list(buf_pool_t *buf_pool,
        bpage != nullptr && !freed &&
        (scan_all || scanned < BUF_LRU_SEARCH_SCAN_THRESHOLD);
        ++scanned, bpage = buf_pool->lru_scan_itr.get()) {
+
     free_scan_during_get_call_count++;
     ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
     auto prev = UT_LIST_GET_PREV(LRU, bpage);
@@ -1158,51 +1159,76 @@ static bool buf_LRU_free_from_common_LRU_list(buf_pool_t *buf_pool,
       break;
     }
   }
-  // buf_page_t *bpage;
-  //   for (bpage = UT_LIST_GET_LAST(buf_pool->LRU); // mod start
-  //      bpage != nullptr && !freed &&
-  //      (scan_all || scanned < BUF_LRU_SEARCH_SCAN_THRESHOLD);
-  //      ++scanned, bpage = buf_pool->lru_scan_itr.get()) {
-  //   free_scan_during_get_call_count++;
-  //   ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
-  //   auto prev = UT_LIST_GET_PREV(LRU, bpage);
-  //   auto block_mutex = buf_page_get_mutex(bpage);
 
-  //   buf_pool->lru_scan_itr.set(prev);
 
-  //   ut_ad(bpage->in_LRU_list);
-  //   ut_ad(buf_page_in_file(bpage));
+  if (scanned) {
+    MONITOR_INC_VALUE_CUMULATIVE(MONITOR_LRU_SEARCH_SCANNED,
+                                 MONITOR_LRU_SEARCH_SCANNED_NUM_CALL,
+                                 MONITOR_LRU_SEARCH_SCANNED_PER_CALL, scanned);
+  }
 
-  //   const auto accessed = buf_page_is_accessed(bpage);
+  ut_ad(freed ? !mutex_own(&buf_pool->LRU_list_mutex)
+              : mutex_own(&buf_pool->LRU_list_mutex));
 
-  //   if (bpage->was_stale()) {
-  //     freed = buf_page_free_stale(buf_pool, bpage);
-  //   } else {
-  //     mutex_enter(block_mutex);
+  return (freed);
+}
 
-  //     if (buf_flush_ready_for_replace(bpage)) {
-  //       freed = buf_LRU_free_page(bpage, true);
-  //     }
+[[maybe_unused]] static bool buf_LRU_free_from_common_LRU_list_scan_all(buf_pool_t *buf_pool,
+                                              bool scan_all) {
+  ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
 
-  //     if (!freed) {
-  //       mutex_exit(block_mutex);
-  //     }
-  //   }
+  bool freed{};
+  ulint scanned{};
+  scan_all = true; // 强制扫描整个LRU列表
+  for (buf_page_t *bpage = UT_LIST_GET_LAST(buf_pool->LRU); //modify  使其从头开始遍历且遍历整个LRU
+       bpage != nullptr && !freed &&
+       (scan_all || scanned < BUF_LRU_SEARCH_SCAN_THRESHOLD);
+       ++scanned, bpage = buf_pool->lru_scan_itr.get()) {
+   
 
-  //   if (freed && accessed == std::chrono::steady_clock::time_point{}) {
-  //     /* Keep track of pages that are evicted without
-  //     ever being accessed. This gives us a measure of
-  //     the effectiveness of readahead */
-  //     ++buf_pool->stat.n_ra_pages_evicted;
-  //   }
+    free_scan_during_get_call_count++;
+    ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
+    auto prev = UT_LIST_GET_PREV(LRU, bpage);
 
-  //   ut_ad(!mutex_own(block_mutex));
+    // 生成随机数
+    int k = 5;
+    // 获取下k个页面
+    while(k-- && prev != nullptr) {
+      prev = UT_LIST_GET_PREV(LRU, prev);
+      if(prev == nullptr) {
+        break; // 如果没有前一个页面，跳出循环
+      }
+    }
+    
 
-  //   if (freed) {
-  //     break;
-  //   }
-  // }
-  // buf_pool->lru_scan_itr.set(nullptr);
+    auto block_mutex = buf_page_get_mutex(bpage);
+
+    buf_pool->lru_scan_itr.set(prev);
+
+    ut_ad(bpage->in_LRU_list);
+    ut_ad(buf_page_in_file(bpage));
+
+
+    // const auto accessed = buf_page_is_accessed(bpage);
+    if (bpage->was_stale()) {
+      freed = buf_page_free_stale(buf_pool, bpage);
+    } else {
+      mutex_enter(block_mutex);
+      volatile bool ready = buf_flush_ready_for_replace(bpage, false);
+      if (ready) {
+      }
+      if (!freed) {
+        mutex_exit(block_mutex);
+      }
+    }
+
+    ut_ad(!mutex_own(block_mutex));
+
+    if (freed) {
+      break;
+    }
+  }
+  buf_pool->lru_scan_itr.set(nullptr);
 
 
   if (scanned) {
@@ -1234,7 +1260,11 @@ bool buf_LRU_scan_and_free_block(buf_pool_t *buf_pool, bool scan_all) {
 
   if (!freed) {
     STRACE(SINGLE, BEGIN);
-    freed = buf_LRU_free_from_common_LRU_list(buf_pool, scan_all);
+    if(srv_free_without_flush){
+      freed = buf_LRU_free_from_common_LRU_list_scan_all(buf_pool, scan_all); //modify
+    }else{
+      freed = buf_LRU_free_from_common_LRU_list(buf_pool, scan_all);
+    }
     STRACE(SINGLE, END);
   }
 

@@ -246,7 +246,7 @@ struct row_log_t {
   return log->file.is_open();
 }
 
-/** Allocate the memory for the log buffer.
+/** Allocate the memory for the log buffer.   
 @param[in,out]  log_buf Buffer used for log operation
 @return true if success, false if not */
 [[nodiscard]] static bool row_log_block_allocate(row_log_buf_t &log_buf) {

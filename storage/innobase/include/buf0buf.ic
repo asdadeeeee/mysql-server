@@ -48,7 +48,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 #include "ut0new.h"
 #endif /* !UNIV_HOTBACKUP */
 
-/** A chunk of buffers. The buffer pool is allocated in chunks. */
+/** A chunk of buffers. The buffer pool is allocated in chunks. */=
 struct buf_chunk_t {
   ulint size;          /*!< size of frames[] and blocks[] */
   unsigned char *mem;  /*!< pointer to the memory area which

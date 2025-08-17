@@ -702,7 +702,7 @@ void buf_flush_insert_sorted_into_flush_list(
 
 
 
-bool buf_flush_ready_for_replace(buf_page_t *bpage) {
+bool buf_flush_ready_for_replace(buf_page_t *bpage , bool use_free_without_flush) {
   ut_d(auto buf_pool = buf_pool_from_bpage(bpage));
   ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
   ut_ad(mutex_own(buf_page_get_mutex(bpage)));
@@ -724,13 +724,13 @@ bool buf_flush_ready_for_replace(buf_page_t *bpage) {
   }
 
   #ifdef use_my_page_without_flush
-  if(is_special_page((buf_block_t*)bpage)){//modify
+  if(use_free_without_flush && is_special_page((buf_block_t*)bpage)){//modify
       // std::lock_guard<std::mutex> m(my_page_in_file_set_mutex);
       if(// my_page_in_file_set.count(bpage->id) != 0 && 
           srv_free_without_flush
         ){
         if(bpage->is_dirty()){
-          ib::info(ER_IB_MSG_13) << "skip flush page" << bpage->id;
+          // ib::info(ER_IB_MSG_13) << "skip flush page" << bpage->id;
           buf_flush_write_complete_fast(bpage);
         }
         return true; 
@@ -1988,9 +1988,10 @@ static ulint buf_flush_LRU_list_batch(buf_pool_t *buf_pool, ulint max) {
 
   for (bpage = UT_LIST_GET_LAST(buf_pool->LRU);
        bpage != nullptr && count + evict_count < max &&
-       // free_len < srv_LRU_scan_depth + withdraw_depth && //modify
+       free_len < srv_LRU_scan_depth + withdraw_depth && //modify
        lru_len > BUF_LRU_MIN_LEN;
        ++scanned, bpage = buf_pool->lru_hp.get()) {
+
     ut_ad(mutex_own(&buf_pool->LRU_list_mutex));
     auto prev = UT_LIST_GET_PREV(LRU, bpage);
     buf_pool->lru_hp.set(prev);
@@ -2008,20 +2009,24 @@ static ulint buf_flush_LRU_list_batch(buf_pool_t *buf_pool, ulint max) {
       if (acquired && buf_flush_ready_for_replace(bpage)) {
         /* block is ready for eviction i.e., it is
         clean and is not IO-fixed or buffer fixed. */
+        STRACE(LRU,BEGIN); 
         if (buf_LRU_free_page(bpage, true)) {
           ++evict_count;
           mutex_enter(&buf_pool->LRU_list_mutex);
         } else {
           mutex_exit(block_mutex);
         }
+        STRACE(LRU, END);
       }
 // #ifndef use_my_page_without_flush
+
       else if (acquired && buf_flush_ready_for_flush(bpage, BUF_FLUSH_LRU)) { //modify 取消这一步
         /* Block is ready for flush. Dispatch an IO request. The IO helper
         thread will put it on the free list in the IO completion routine. */
         mutex_exit(block_mutex);
         buf_flush_page_and_try_neighbors(bpage, BUF_FLUSH_LRU, max, &count);
       }
+
 // #else
 //       else if (acquired) {
 //         fil_space_t *space = bpage->get_space();
@@ -2111,9 +2116,7 @@ static ulint buf_do_LRU_batch(buf_pool_t *buf_pool, ulint max) {
   }
 
   if (max > count) {
-    STRACE(LRU, BEGIN);
     count += buf_flush_LRU_list_batch(buf_pool, max - count);
-    STRACE(LRU, END);
   }
 
   return (count);
@@ -3259,11 +3262,30 @@ static ulint pc_flush_slot(void) {
       os_event_reset(page_cleaner->is_requested);
     }
 
-    if (!page_cleaner->is_running) {
+    if (!page_cleaner->is_running) { //modify调整顺序
       slot->n_flushed_lru = 0;
       slot->n_flushed_list = 0;
     } else {
       mutex_exit(&page_cleaner->mutex);
+      // if (!page_cleaner->is_running) {
+      //   slot->n_flushed_list = 0;
+      // } else {
+      //   /* Flush pages from flush_list if required */
+      //   if (page_cleaner->requested) {
+      //     const auto flush_list_start = std::chrono::steady_clock::now();
+
+      //     slot->succeeded_list = buf_flush_do_batch(
+      //         buf_pool, BUF_FLUSH_LIST, slot->n_pages_requested,
+      //         page_cleaner->lsn_limit, &slot->n_flushed_list); //modify 调整顺序
+
+      //     flush_list_time = std::chrono::steady_clock::now() - flush_list_start;
+      //     list_pass = 1;
+      //   } else {
+      //     slot->n_flushed_list = 0;
+      //     slot->succeeded_list = true;
+      //   }
+      // }
+
 
       const auto lru_start = std::chrono::steady_clock::now();
 
@@ -3282,7 +3304,7 @@ static ulint pc_flush_slot(void) {
 
           slot->succeeded_list = buf_flush_do_batch(
               buf_pool, BUF_FLUSH_LIST, slot->n_pages_requested,
-              page_cleaner->lsn_limit, &slot->n_flushed_list); //modify 调整顺序
+              page_cleaner->lsn_limit, &slot->n_flushed_list); //modify调整顺序
 
           flush_list_time = std::chrono::steady_clock::now() - flush_list_start;
           list_pass = 1;
